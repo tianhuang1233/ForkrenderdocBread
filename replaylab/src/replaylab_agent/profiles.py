@@ -67,6 +67,7 @@ _ALLOWED_OPTION_KEYS = frozenset(
         "temperature",
         "thinking_budget_tokens",
         "timeout_seconds",
+        "trusted_agent_executable",
     }
 )
 
@@ -397,6 +398,18 @@ class Profile:
             raise ConfigurationError(
                 "subscription_auth_flow is valid only for Agent subscription profiles"
             )
+        if "trusted_agent_executable" in self.options:
+            executable = self.options["trusted_agent_executable"]
+            if executable == "":
+                self.options.pop("trusted_agent_executable")
+            elif (
+                preset.kind != "agent" or not preset.command
+                or not isinstance(executable, str) or len(executable) > 4096
+                or any(c in executable for c in ("\0", "\r", "\n", '"'))
+                or not Path(executable).is_absolute()
+                or (os.name == "nt" and Path(executable).suffix.lower() not in {".exe", ".cmd"})
+            ):
+                raise ConfigurationError("expected an absolute executable path for a built-in Agent")
         for key, value in self.options.items():
             if isinstance(value, (dict, list, tuple, set)):
                 raise ConfigurationError(f"profile option '{key}' must be a scalar value")

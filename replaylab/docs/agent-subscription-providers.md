@@ -1,9 +1,9 @@
 # Agent subscription provider matrix
 
 Verified against the vendors' official documentation on 2026-09-05. These are
-subscription/CLI connections, not API-key adapters. ReplayLab invokes only the
-fixed command in its built-in provider catalog, stores no vendor subscription
-token in the profile JSON, and performs an ACP/app-server handshake without
+subscription/CLI connections. Bread AI uses the protocol arguments in its
+built-in provider catalog, stores no vendor subscription token in the profile
+JSON, and performs an ACP/app-server handshake without
 sending a chat prompt. Every built-in vendor uses one durable, profile-scoped
 state root: ReplayLab sets the vendor's documented root variable where one
 exists and redirects the process home for CLIs which document only a home-based
@@ -23,11 +23,21 @@ operating-system credential storage independently of those paths.
 | Anthropic Claude Code | ReplayLab opens `claude auth login` with this connection's profile-isolated `CLAUDE_CONFIG_DIR`; the user completes Anthropic's official login in that terminal. | Built-in `claude-agent-acp` over stdio. This is the Agent Client Protocol reference adapter around the official Claude Code CLI, not an Anthropic-native ACP server. ReplayLab supplies one strict project MCP, the selected project Skills and `AskUserQuestion` elicitation. | A selected id is passed as `ANTHROPIC_MODEL`; blank follows the subscription default. Availability remains controlled by the signed-in plan. |
 | Custom ACP | ReplayLab never guesses a login command. Authentication must already be configured by the user. | User-entered ACP stdio command | Handshake discovery when available, or manual exact model. The command is never automatically trusted. |
 
-For a new built-in provider connection, qrenderdoc visibly checks trust only for
-the read-only official catalog command and **Save and Connect** immediately runs
-the relevant login and no-prompt handshake. Custom ACP continues to require an
-explicit trust checkbox after the user reviews every argument. A missing CLI is
-reported with its exact official installation command/link.
+Leave **Agent command** empty to detect the executable automatically. On Windows,
+Bread AI checks the process PATH and the current machine and user PATH settings.
+For Codex it also checks `CODEX_APP_RUNTIME_CLI_PATH`, the local Codex installation
+and the current user's registered desktop package. A client with a usable
+`app/resources/codex.exe` needs no separate CLI installation. Automatic detection
+follows client updates. Each connection keeps its own sign-in.
+
+To select a specific installation, browse for the executable or enter its full
+path and confirm **Process trust**. On Windows, the editor expands common path
+prefixes such as `%LOCALAPPDATA%` and `%ProgramFiles%` before saving the reviewed
+file path. Bread AI supplies the protocol arguments
+(such as `app-server`). **Save and Test** on an existing connection saves the new
+path before starting the handshake. A missing selected file causes an error.
+Clear the field to return to automatic detection. Custom ACP still takes one
+executable or argument per line and requires explicit trust.
 
 Before every login, probe and task, ReplayLab regenerates the provider-specific
 containment files and launch flags. Copilot receives exact

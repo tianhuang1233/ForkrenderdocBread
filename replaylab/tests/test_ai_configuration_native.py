@@ -271,6 +271,32 @@ def test_os_credential_round_trip_is_compatible_with_backend(native):
         WindowsCredentialStore().delete(id)
 
 
+def test_builtin_executable_path_round_trips_without_replacing_protocol(native):
+    from replaylab_agent.process_env import resolved_agent_argv
+
+    location = native.local / "中文 目录" / "codex.exe"
+    location.parent.mkdir(parents=True)
+    location.write_bytes(b"MZ" + bytes(65536))
+    result = native("profile", "add", "desktop", "--preset", "codex", "--option",
+                    f"trusted_agent_executable={location}", "--command-json", "[]", "--json")
+    assert result["exitCode"] == 0, result
+    saved = ProfileStore(native.path).load().profiles["desktop"]
+    assert saved.command == []
+    assert resolved_agent_argv(saved, environ={}) == [str(location.resolve()), "app-server"]
+    row = json.loads(native("profile", "list", "--json")["output"])[0]
+    assert row["options"]["trusted_agent_executable"] == str(location)
+    for path in (r".\codex.exe", "codex app-server", str(location) + "\n--config"):
+        result = native("profile", "update", "desktop", "--option",
+                        f"trusted_agent_executable={path}", "--json")
+        assert result["exitCode"] != 0
+        assert ProfileStore(native.path).load().profiles["desktop"].options == saved.options
+    result = native("profile", "update", "desktop", "--option", "trusted_agent_executable=", "--json")
+    assert result["exitCode"] == 0, result
+    restored = ProfileStore(native.path).load().profiles["desktop"]
+    assert "trusted_agent_executable" not in restored.options
+    assert restored.argv == ["codex", "app-server"]
+
+
 def test_subscription_can_be_saved_without_starting_login(native):
     result = native("profile", "add", "offline-subscription", "--preset", "codex", "--json")
     assert result["exitCode"] == 0, result

@@ -264,6 +264,20 @@ QString validate(QJsonObject &row)
   const QJsonArray trusted = preset.value(QStringLiteral("command")).toArray();
   if(!api && command.isEmpty())
     return invalidSettings(QStringLiteral("command"));
+  const QJsonValue executable = row.value(QStringLiteral("options")).toObject().value(
+      QStringLiteral("trusted_agent_executable"));
+  if(!executable.isUndefined())
+  {
+    const QString path = executable.toString();
+    if(api || trusted.isEmpty() || !cleanLine(path, 4096) || path.contains(QLatin1Char('"')) ||
+       !QDir::isAbsolutePath(path)
+#ifdef Q_OS_WIN
+       || (!path.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive) &&
+           !path.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive))
+#endif
+    )
+      return invalidSettings(QStringLiteral("trusted_agent_executable"));
+  }
   static const QRegularExpression secret(
       QStringLiteral("(?:^|[-_.])(?:api[-_]?key|auth|authentication|authorization|bearer|cookie|"
                      "cookies|credential|credentials|header|headers|key|password|passwd|pat|secret|"
@@ -784,6 +798,14 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
         {
           const QString key = value.section(QLatin1Char('='), 0, 0);
           const QString setting = value.mid(key.size() + 1);
+          if(key == QStringLiteral("trusted_agent_executable") && value.contains(QLatin1Char('=')))
+          {
+            if(setting.isEmpty())
+              options.remove(key);
+            else
+              options[key] = setting;
+            continue;
+          }
           if(key == QStringLiteral("max_output_tokens"))
           {
             outputTokenLimitChanged = true;

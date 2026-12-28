@@ -116,7 +116,9 @@ async def test_real_codex_named_permissions_survive_mcp_reload_and_followup(
     synthetic_api_key = "sk-bread-local-test-not-a-real-key"
     environment = external_agent_environment(
         profile,
-        extra={"BREAD_LOCAL_TEST_KEY": "synthetic-test-key", "OPENAI_API_KEY": synthetic_api_key,
+        # Keep synthetic Responses traffic on loopback even with a Windows system proxy.
+        extra={"NO_PROXY": "127.0.0.1,localhost",
+               "BREAD_LOCAL_TEST_KEY": "synthetic-test-key", "OPENAI_API_KEY": synthetic_api_key,
                "CODEX_API_KEY": synthetic_api_key},
         environ={**os.environ, "LOCALAPPDATA": str(tmp_path / "local-app-data")},
     )
@@ -219,6 +221,7 @@ async def test_real_codex_named_permissions_survive_mcp_reload_and_followup(
         assert calls.count("thread/start") == 1 and calls.count("turn/start") == 2
         assert calls.count("mcpServerStatus/list") >= 3
         assert len(requests) == (3 if with_bread else 2) and all(path == "/v1/responses" for path, _ in requests)
+        assert any(name.rsplit(".", 1)[-1] == "view_image" for name in seen_tools)
         assert not any("node_repl" in name for name in seen_tools)
         connector._verify_thread_read_scope(scopes[0], [str(owned)])
         if with_bread:

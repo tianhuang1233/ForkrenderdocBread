@@ -150,6 +150,8 @@ _CODEX_FORBIDDEN_ARGS = frozenset(
         "--dangerously-bypass-approvals-and-sandbox",
     }
 )
+# Codex exposes view_image natively. Desktop builds reject tools.view_image
+# as a command-line override before app-server can initialize.
 _CODEX_CONFIG_OVERRIDES = (
     'model_provider="replaylab_openai_subscription"',
     'model_providers.replaylab_openai_subscription.name="Bread OpenAI subscription"',
@@ -192,7 +194,6 @@ _CODEX_CONFIG_OVERRIDES = (
     "features.memories=false",
     "project_doc_max_bytes=0",
     "project_doc_fallback_filenames=[]",
-    "tools.view_image=true",
     'web_search="disabled"',
     'history.persistence="none"',
     "allow_login_shell=false",

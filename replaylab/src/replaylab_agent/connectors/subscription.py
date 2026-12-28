@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .. import native_vendor
+from ..agent_context import harden_codex_argv
 from ..errors import AuthenticationError, ConfigurationError, ConnectorError
 from ..process_env import (
     agent_command_argv,
@@ -121,6 +122,10 @@ def detect_subscription(
         message = f"{provider.title} CLI detected; sign-in state is checked only after approval."
         message_id = "subscription.cli-detected"
         message_args = [provider.title]
+    elif profile.options.get("trusted_agent_executable"):
+        message = f"Cannot find the selected Agent executable: {command}"
+        message_id = "subscription.executable-missing"
+        message_args = [command]
     else:
         message = provider.install_hint or f"Required provider CLI was not found: {command}"
         message_id = "subscription.cli-missing"
@@ -135,6 +140,7 @@ def detect_subscription(
         "messageId": message_id,
         "messageArgs": message_args,
         "installed": installed,
+        "executable": executable,
         # Detection is process-free, so account state is deliberately unknown.
         "authenticated": None,
         "authUrl": "",
@@ -226,8 +232,10 @@ class SubscriptionBackend:
         self,
         profile: Profile, timeout: float, environment: Mapping[str, str]
     ) -> CodexAppServerConnector:
+        # Check the default task's startup flags before reporting a usable
+        # connection. Account and catalog RPCs need no task MCP route or turn.
         return CodexAppServerConnector(
-            profile.argv,
+            harden_codex_argv(profile.argv),
             cwd=self.workspace,
             timeout=timeout,
             env=environment,
@@ -487,6 +495,13 @@ class SubscriptionBackend:
                 model_reasoning_efforts=codex_model_reasoning_efforts(details, models),
             )
 
+    def _login_executable(self, profile: Profile, command: str) -> str:
+        # Login uses the same reviewed executable as the handshake unless it
+        # needs a separate tool (e.g. claude vs claude-agent-acp).
+        if profile.options.get("trusted_agent_executable") and command == profile.provider.command[0]:
+            return resolve_agent_executable(profile, environ=self.environ)
+        return resolve_known_vendor_executable(profile.preset, command, environ=self.environ)
+
     async def _run_captured_login(
         self, profile: Profile, flow: str, cancel: asyncio.Event
     ) -> None:
@@ -495,9 +510,7 @@ class SubscriptionBackend:
             login.append("--device-code" if flow == "device" else "--web-flow")
         if not login:
             raise ConfigurationError("the provider catalog has no login command")
-        resolved = resolve_known_vendor_executable(
-            profile.preset, login[0], environ=self.environ
-        )
+        resolved = self._login_executable(profile, login[0])
         if not resolved:
             raise ConnectorError(profile.provider.install_hint or "provider CLI is missing")
         argv = [resolved, *login[1:]]
@@ -572,7 +585,7 @@ class SubscriptionBackend:
         login = profile.provider.subscription_login
         if not login:
             raise ConfigurationError("the provider catalog has no DeepSeek browser setup command")
-        resolved = resolve_known_vendor_executable(profile.preset, login[0], environ=self.environ)
+        resolved = self._login_executable(profile, login[0])
         if not resolved:
             raise ConnectorError(profile.provider.install_hint or "provider CLI is missing")
         environment = self._environment(profile)
@@ -625,9 +638,7 @@ class SubscriptionBackend:
         login = list(profile.provider.subscription_login)
         if not login:
             raise ConfigurationError("the provider catalog has no terminal login command")
-        resolved = resolve_known_vendor_executable(
-            profile.preset, login[0], environ=self.environ
-        )
+        resolved = self._login_executable(profile, login[0])
         if not resolved:
             raise ConnectorError(profile.provider.install_hint or "provider CLI is missing")
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(

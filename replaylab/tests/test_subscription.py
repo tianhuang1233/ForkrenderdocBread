@@ -114,7 +114,7 @@ def test_qrenderdoc_exposes_agent_catalog_and_preserves_acp_save_contract() -> N
     assert "QPlainTextEdit *agentCommand" in assistant_source
     assert "QCheckBox *trustACP" in assistant_source
     assert 'preset.value(lit("subscriptionLoginMode"))' in assistant_source
-    assert "connectSubscription->setEnabled(!editing || savedProviderSelected)" in assistant_source
+    assert "connectSubscription->setEnabled(savedProviderSelected)" in assistant_source
     assert "if(!selectedProviderMatchesEditingProfile())" in assistant_source
     assert "state->presetId = selectedPresetId()" in assistant_source
     assert "agentProvider->setEnabled(false)" in assistant_source
@@ -126,8 +126,12 @@ def test_qrenderdoc_exposes_agent_catalog_and_preserves_acp_save_contract() -> N
     assert 'lit("allow_unsandboxed_agent=true")' in assistant_source
     assert 'arguments << lit("--command-json")' in assistant_source
     assert 'arguments << lit("--command-json") << lit("[]")' in assistant_source
-    assert "exact non-editable command" in assistant_source
-    assert "read-only command" not in assistant_source
+    assert "agentCommand->setReadOnly" not in assistant_source
+    assert "QLineEdit *agentExecutable" in assistant_source
+    assert 'QStringLiteral("trusted_agent_executable=")' in assistant_source
+    assert "updateAgentTrust(false)" in assistant_source
+    assert "!agentCommandMatchesSaved() || !agentCommandTrusted()" in assistant_source
+    assert "commandEditor->setEnabled(false)" in assistant_source
 
     editor_start = assistant_source.index(
         "std::function<void(const QJsonObject &)> editConnection"
@@ -615,6 +619,30 @@ async def test_codex_backend_reuses_account_login_and_model_list(monkeypatch) ->
     assert events[0]["userCode"] == "ABCD-EFGH"
     assert events[1]["kind"] == "loginCompleted"
     assert events[1]["messageId"] == "subscription.codex-login-completed"
+
+
+@pytest.mark.asyncio
+async def test_codex_connection_checks_default_task_startup_flags(tmp_path, monkeypatch) -> None:
+    import replaylab_agent.connectors.subscription as subscription
+    from replaylab_agent.native_mcp import native_codex_argv
+
+    executable = str(tmp_path / "Codex Desktop" / "codex.exe")
+    monkeypatch.setattr(subscription, "resolve_agent_executable",
+                        lambda profile, *, environ=None: executable)
+    commands = []
+
+    async def read_account(connector):
+        commands.append(list(connector.command))
+        return {"account": None}
+
+    monkeypatch.setattr(subscription.CodexAppServerConnector, "account_read", read_account)
+    backend = subscription.SubscriptionBackend(
+        Profile("codex-main", "codex"), timeout=5, emit=lambda event: None,
+        environ={"LOCALAPPDATA": str(tmp_path)},
+    )
+    await backend.test(asyncio.Event())
+
+    assert commands == [native_codex_argv([executable, "app-server"], None)]
 
 
 @pytest.mark.asyncio

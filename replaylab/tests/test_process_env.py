@@ -56,6 +56,91 @@ def _windows_fallbacks(monkeypatch) -> None:
     monkeypatch.setattr(process_env, "_is_windows_platform", lambda: True)
 
 
+def test_codex_desktop_runtime_hint_is_not_an_environment_passthrough(tmp_path, monkeypatch):
+    _windows_fallbacks(monkeypatch)
+    executable = _write_file(tmp_path / "Codex 客户端/resources/codex.exe", b"MZ" + bytes(65536))
+    source = {"PATH": "", "CODEX_APP_RUNTIME_CLI_PATH": str(executable),
+              "LOCALAPPDATA": str(tmp_path / "local")}
+    profile = Profile("test", "codex")
+    assert resolved_agent_argv(profile, environ=source) == [str(executable.resolve()), "app-server"]
+    assert "CODEX_APP_RUNTIME_CLI_PATH" not in external_agent_environment(profile, environ=source)
+    assert "CODEX_APP_RUNTIME_CLI_PATH" not in host_process_environment(environ=source)
+    for hint in ("codex.exe", str(executable.with_name("other.exe")), str(executable) + " --args"):
+        assert not resolve_agent_executable(profile, environ={**source, "CODEX_APP_RUNTIME_CLI_PATH": hint})
+    executable.write_bytes(b"bad" + bytes(65536))
+    assert not resolve_agent_executable(profile, environ=source)
+
+
+def test_registered_store_codex_works_without_cli_or_inherited_hint(tmp_path, monkeypatch):
+    from replaylab_agent import windows_agent
+
+    _windows_fallbacks(monkeypatch)
+    root = tmp_path / "Program Files/WindowsApps/OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0"
+    gui = _write_file(root / "app/Codex.exe", b"MZ" + bytes(65536))
+    alias = _write_file(tmp_path / "Microsoft/WindowsApps/codex", b"alias")
+    monkeypatch.setattr(windows_agent, "installed_path", lambda: "")
+    monkeypatch.setattr(windows_agent, "codex_package_roots", lambda: [root])
+    monkeypatch.setenv("PATH", os.pathsep.join([str(gui.parent), str(alias.parent)]))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.delenv("CODEX_APP_RUNTIME_CLI_PATH", raising=False)
+    profile = Profile("test", "codex", command=["never-run", "--config"])
+    assert not resolve_agent_executable(profile)
+    cli = _write_file(root / "app/resources/codex.exe", b"MZ" + bytes(65536))
+    assert resolved_agent_argv(profile) == [str(cli.resolve()), "app-server"]
+    assert detect_subscription(profile)["executable"] == str(cli.resolve())
+    assert not resolve_agent_executable(profile, environ={"PATH": ""})
+    checks = run_doctor(profile, SimpleNamespace(skills={}), bridge=SimpleNamespace(instances=lambda: []),
+                        mcp_executable=Path(sys.executable), include_external_mcp=False)
+    assert next(check for check in checks if check.name == "agent-command").status == "ok"
+
+
+def test_built_in_agents_refresh_path_and_skip_shadowing_aliases(tmp_path, monkeypatch):
+    from replaylab_agent import windows_agent
+
+    _windows_fallbacks(monkeypatch)
+    alias = _write_file(tmp_path / "Microsoft/WindowsApps/gemini", b"alias")
+    cli = _write_file(tmp_path / "new path/gemini", b"cli")
+    monkeypatch.setenv("PATH", str(alias.parent))
+    monkeypatch.setattr(windows_agent, "installed_path", lambda: os.pathsep.join(
+        [str(alias.parent), ".", str(cli.parent)]))
+    assert resolve_agent_executable(Profile("test", "gemini-acp")) == str(cli.resolve())
+    assert resolve_agent_executable(Profile("custom", "custom-acp", command=["gemini"])) == str(alias.resolve())
+
+
+@pytest.mark.parametrize("preset,command", [("codex", "codex"), ("gemini-acp", "gemini")])
+def test_trusted_executable_preserves_protocol_and_never_falls_back(tmp_path, preset, command):
+    explicit = _write_file(tmp_path / "我的 程序" / f"{command}.exe", b"MZ" + bytes(65536))
+    fallback = _write_file(tmp_path / "other" / command, b"other")
+    env = {"PATH": str(fallback.parent), "LOCALAPPDATA": str(tmp_path)}
+    profile = Profile("test", preset, command=["ignored", "--untrusted"],
+                      options={"trusted_agent_executable": str(explicit)})
+    expected = [str(explicit.resolve()), *profile.provider.command[1:]]
+    assert resolved_agent_argv(profile, environ=env) == expected
+    backend = SubscriptionBackend(profile, timeout=5, emit=lambda event: None, environ=env)
+    try:
+        assert backend._resolved_profile().argv == expected
+        if preset == "gemini-acp":
+            assert backend._login_executable(profile, command) == expected[0]
+    finally:
+        backend.close()
+    explicit.unlink()
+    assert detect_subscription(profile, environ=env)["messageId"] == "subscription.executable-missing"
+    with pytest.raises(ConfigurationError):
+        resolved_agent_argv(profile, environ=env)
+    profile.options.clear()
+    assert resolved_agent_argv(profile, environ=env)[0] == str(fallback.resolve())
+
+
+@pytest.mark.parametrize("preset,path", [
+    ("custom-acp", sys.executable), ("openai", sys.executable), ("codex", "./codex"),
+    ("codex", sys.executable + "\n--config"), ("codex", True),
+])
+def test_trusted_executable_requires_a_single_absolute_builtin_path(preset, path):
+    with pytest.raises(ConfigurationError, match="absolute executable"):
+        Profile("test", preset, "test", command=["cli"], options={"trusted_agent_executable": path}).validate()
+
+
 def test_known_vendor_path_has_priority_over_bundled_codex(tmp_path, monkeypatch) -> None:
     _windows_fallbacks(monkeypatch)
     path_executable = _write_file(tmp_path / "path-bin" / "codex", b"path-codex")

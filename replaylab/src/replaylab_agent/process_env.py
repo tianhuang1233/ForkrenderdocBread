@@ -104,9 +104,10 @@ RESERVED_CREDENTIAL_ENV = (
     | REPLAYLAB_CONTROL_ENV
     | frozenset(
         {
-            "CLAUDE_CONFIG_DIR",
             "ALL_PROXY",
+            "CLAUDE_CONFIG_DIR",
             "CODEBUDDY_CONFIG_DIR",
+            "CODEX_APP_RUNTIME_CLI_PATH",
             "COPILOT_HOME",
             "CURSOR_CONFIG_DIR",
             "CURL_CA_BUNDLE",
@@ -980,14 +981,29 @@ def host_process_environment(
 
 
 def resolve_executable(
-    command: str, *, environ: Mapping[str, str] | None = None
+    command: str, *, environ: Mapping[str, str] | None = None, skip_aliases: bool = False
 ) -> str:
     """Resolve a command without ever consulting the task working directory."""
+
+    def candidate_file(path: Path) -> str:
+        try:
+            if not path.is_file() or (os.name != "nt" and not os.access(path, os.X_OK)):
+                return ""
+            if skip_aliases and is_packaged_windows_executable(str(path)):
+                return ""
+            resolved = path.resolve()
+            if skip_aliases and resolved != path and is_packaged_windows_executable(str(resolved)):
+                return ""
+            return str(resolved)
+        except (OSError, ValueError):
+            # A stale PATH entry or an inaccessible app alias must not shadow
+            # another installation later on PATH.
+            return ""
 
     source = os.environ if environ is None else environ
     expanded = Path(command).expanduser()
     if expanded.is_absolute():
-        return str(expanded.resolve()) if expanded.is_file() else ""
+        return candidate_file(expanded)
     if any(separator in command for separator in ("/", "\\")):
         # Relative executable paths make an untrusted task cwd executable.
         return ""
@@ -1006,6 +1022,8 @@ def resolve_executable(
         ]
         extensions = pathext + [""]
     for directory in source.get("PATH", "").split(os.pathsep):
+        if os.name == "nt":
+            directory = directory.strip().strip('"')
         if not directory:
             continue
         directory_path = Path(directory).expanduser()
@@ -1013,9 +1031,9 @@ def resolve_executable(
             # Relative PATH entries (including '.') would consult the task cwd.
             continue
         for extension in extensions:
-            candidate = directory_path / f"{command}{extension}"
-            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
-                return str(candidate.resolve())
+            resolved = candidate_file(directory_path / f"{command}{extension}")
+            if resolved:
+                return resolved
     return ""
 
 
@@ -1029,8 +1047,18 @@ def is_packaged_windows_executable(path: str) -> bool:
     if not _is_windows_platform():
         return False
     normalized = os.path.abspath(path).replace("/", "\\").casefold()
-    return "\\program files\\windowsapps\\" in normalized or (
-        "\\appdata\\local\\microsoft\\windowsapps\\" in normalized
+    if "\\appdata\\local\\microsoft\\windowsapps\\" in normalized:
+        return True
+    if "\\windowsapps\\" not in normalized:
+        return False
+    # The Store desktop client ships a real CLI *inside* its resources. Neither
+    # the GUI launcher nor a per-user app execution alias has this layout.
+    return not (
+        re.search(
+            r"\\windowsapps\\openai\.codex_[^\\]+__2p2nqsd0c76g0\\app\\resources\\codex\.exe$",
+            normalized,
+        )
+        and _codex_binary(Path(path))
     )
 
 
@@ -1102,6 +1130,21 @@ def _safe_regular_file(
     return info
 
 
+def _codex_binary(candidate: Path) -> str:
+    if not candidate.is_absolute() or candidate.name.casefold() != "codex.exe":
+        return ""
+    if _safe_regular_file(
+        candidate, minimum_size=_MIN_CODEX_EXE_BYTES, maximum_size=_MAX_CODEX_EXE_BYTES
+    ) is None:
+        return ""
+    try:
+        resolved = candidate.resolve(strict=True)
+        with resolved.open("rb") as stream:
+            return str(resolved) if stream.read(2) == b"MZ" else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def _bundled_codex_executable(source: Mapping[str, str]) -> str:
     """Resolve one bounded official Codex desktop installation layout.
 
@@ -1138,25 +1181,13 @@ def _bundled_codex_executable(source: Mapping[str, str]) -> str:
                     continue
                 version_dir = Path(entry.path)
                 executable = version_dir / "codex.exe"
-                file_info = _safe_regular_file(
-                    executable,
-                    minimum_size=_MIN_CODEX_EXE_BYTES,
-                    maximum_size=_MAX_CODEX_EXE_BYTES,
-                )
-                if file_info is None:
+                resolved = _codex_binary(executable)
+                if not resolved or not _is_contained_path(bin_root, Path(resolved)):
                     continue
                 try:
-                    resolved = executable.resolve(strict=True)
-                    if not _is_contained_path(bin_root, resolved):
-                        continue
-                    with resolved.open("rb") as stream:
-                        if stream.read(2) != b"MZ":
-                            continue
-                except (OSError, ValueError):
+                    candidates.append((executable.stat().st_mtime_ns, entry.name, resolved))
+                except OSError:
                     continue
-                candidates.append(
-                    (int(getattr(file_info, "st_mtime_ns", 0)), entry.name, str(resolved))
-                )
     except OSError:
         return ""
     if not candidates:
@@ -1254,16 +1285,40 @@ def resolve_known_vendor_executable(
     """Resolve an audited catalog CLI with tightly bounded Windows fallbacks."""
 
     source = os.environ if environ is None else environ
-    resolved = resolve_executable(command, environ=source)
-    if resolved and not is_packaged_windows_executable(resolved):
+    resolved = resolve_executable(command, environ=source, skip_aliases=True)
+    if resolved:
         return resolved
     expected = _KNOWN_VENDOR_COMMANDS.get(preset_id)
     if expected is None or command.casefold() != expected.casefold() or not _is_windows_platform():
         return ""
+    from . import windows_agent
+
+    # An explicitly supplied environment is isolated (probes, tests, or a
+    # contained child). Do not mix in a different user's registry or packages.
+    if source is os.environ:
+        resolved = resolve_executable(
+            command,
+            environ={
+                "PATH": windows_agent.installed_path(),
+                "PATHEXT": source.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            },
+            skip_aliases=True,
+        )
+        if resolved:
+            return resolved
     if preset_id == "codex":
+        hint = source.get("CODEX_APP_RUNTIME_CLI_PATH", "").strip().strip('"')
+        resolved = _codex_binary(Path(hint))
+        if resolved and not is_packaged_windows_executable(resolved):
+            return resolved
         resolved = _bundled_codex_executable(source)
         if resolved:
             return resolved
+        if source is os.environ:
+            for root in windows_agent.codex_package_roots():
+                resolved = _codex_binary(root / "app" / "resources" / "codex.exe")
+                if resolved and _is_contained_path(root, Path(resolved)):
+                    return resolved
     if preset_id == "cursor-acp":
         resolved = _installed_cursor_executable(source)
         if resolved:
@@ -1276,7 +1331,7 @@ def resolve_known_vendor_executable(
 
 
 def agent_command_argv(profile: Profile) -> list[str]:
-    """Return audited catalog argv for known vendors, explicit argv otherwise."""
+    """Keep vendor arguments fixed. Never activate arbitrary legacy profile.command values."""
 
     expected = _KNOWN_VENDOR_COMMANDS.get(profile.preset)
     if expected is None:
@@ -1284,6 +1339,8 @@ def agent_command_argv(profile: Profile) -> list[str]:
     argv = list(profile.provider.command)
     if not argv or argv[0].casefold() != expected.casefold():
         raise ConfigurationError(f"catalog command mismatch for provider preset: {profile.preset}")
+    if executable := profile.options.get("trusted_agent_executable"):
+        argv[0] = executable
     return argv
 
 
@@ -1294,6 +1351,11 @@ def resolve_agent_executable(
     if not argv:
         return ""
     if profile.preset in _KNOWN_VENDOR_COMMANDS:
+        if profile.options.get("trusted_agent_executable"):
+            # An explicit selection must never silently fall back to a different CLI.
+            if not Path(argv[0]).is_absolute():
+                return ""
+            return resolve_executable(argv[0], environ=environ, skip_aliases=True)
         return resolve_known_vendor_executable(
             profile.preset, argv[0], environ=environ
         )

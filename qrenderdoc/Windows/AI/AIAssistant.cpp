@@ -63,6 +63,7 @@
 #include <QSaveFile>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QFontDatabase>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -3453,11 +3454,16 @@ static const ProviderRuntimeTranslation providerRuntimeTranslations[] = {
      QT_TRANSLATE_NOOP3("AIAssistant", "The Bread Host initialized and executed its read-only runtime status tool.", "connection.host-execution-ok")},
     {"subscription.cli-detected",
      QT_TRANSLATE_NOOP3(
-         "AIAssistant", "%1 CLI detected; sign-in state is checked only after approval.",
+         "AIAssistant", "Found the CLI for %1. Connect to check your sign-in status.",
          "subscription.cli-detected")},
     {"subscription.cli-missing",
      QT_TRANSLATE_NOOP3("AIAssistant", "Required provider CLI was not found: %1\n%2",
                         "subscription.cli-missing")},
+    {"subscription.executable-missing",
+     QT_TRANSLATE_NOOP3("AIAssistant",
+                        "Cannot find the selected Agent executable: %1\nChoose another file or "
+                        "clear the path to use automatic detection.",
+                        "subscription.executable-missing")},
     {"subscription.deepseek-harness-setup-required",
      QT_TRANSLATE_NOOP3("AIAssistant",
                         "Configure DeepSeek access in the connection wizard before testing.",
@@ -3748,6 +3754,8 @@ QString localizeProviderRuntimeMessage(const QString &presetId, const QString &m
         if(messageId == QLatin1String("subscription.cli-missing") && i == 1)
           // i18n-ignore: provider-catalog field identifier used only for localized lookup.
           value = localizeProviderCatalogText(presetId, lit("install_hint"), value);
+        else if(messageId == QStringLiteral("subscription.cli-detected") && i == 0)
+          value = localizeProviderCatalogText(presetId, QStringLiteral("title"), value);
         result = result.arg(value);
       }
       return result;
@@ -9765,6 +9773,12 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
         QStringList savedAgentCommand;
         for(const QJsonValue &arg : existing.value(QStringLiteral("command")).toArray())
           savedAgentCommand << arg.toString();
+        const QJsonObject savedOptions = existing.value(QStringLiteral("options")).toObject();
+        QString savedAgentExecutable =
+            savedOptions.value(QStringLiteral("trusted_agent_executable")).toString();
+        bool savedAgentTrusted =
+            savedOptions.value(QStringLiteral("allow_unsandboxed_agent")).toBool();
+        QString savedPreset = existing.value(QStringLiteral("preset")).toString();
 
         QDialog dialog(page);
         dialog.setWindowTitle(editing ? tr("Edit AI Connection") : tr("Add AI Connection"));
@@ -9846,10 +9860,56 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
         QWidget *agentPage = new QWidget(modePages);
         QFormLayout *agentForm = new QFormLayout(agentPage);
         QComboBox *agentProvider = new QComboBox(agentPage);
-        QPlainTextEdit *agentCommand = new QPlainTextEdit(agentPage);
+        QStackedWidget *commandEditor = new QStackedWidget(agentPage);
+        QWidget *builtInCommand = new QWidget(commandEditor);
+        QGridLayout *commandLayout = new QGridLayout(builtInCommand);
+        commandLayout->setContentsMargins(0, 0, 0, 0);
+        QLineEdit *agentExecutable = new QLineEdit(builtInCommand);
+        agentExecutable->setClearButtonEnabled(true);
+        agentExecutable->setMaxLength(4096);
+        QPushButton *browseAgent = new QPushButton(tr("Browse..."), builtInCommand);
+        QLabel *agentArguments = new QLabel(builtInCommand);
+        agentArguments->setTextFormat(Qt::PlainText);
+        agentArguments->setWordWrap(true);
+        agentArguments->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        commandLayout->addWidget(agentExecutable, 0, 0);
+        commandLayout->addWidget(browseAgent, 0, 1);
+        commandLayout->addWidget(agentArguments, 1, 0, 1, 2);
+        commandEditor->addWidget(builtInCommand);
+        QPlainTextEdit *agentCommand = new QPlainTextEdit(commandEditor);
         agentCommand->setMaximumHeight(72);
         agentCommand->setPlaceholderText(
             tr("Custom ACP only: one non-secret executable or argument per line"));
+        commandEditor->addWidget(agentCommand);
+        commandEditor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+        connect(agentExecutable, &QLineEdit::editingFinished, &dialog, [&]() {
+          // Show the full file being trusted, even for a quoted path copied from Explorer.
+          QString path = agentExecutable->text().trimmed();
+          if(path.size() >= 2 && path.startsWith(QLatin1Char('"')) && path.endsWith(QLatin1Char('"')))
+            path = path.mid(1, path.size() - 2);
+#if defined(Q_OS_WIN)
+          // Only expand known installation roots. Never substitute arbitrary credentials.
+          static const QRegularExpression root(
+              QStringLiteral("^%(LOCALAPPDATA|APPDATA|USERPROFILE|PROGRAMFILES|PROGRAMFILES\\(X86\\)|"
+                             "CODEX_APP_RUNTIME_CLI_PATH)%(?=[/\\\\]|$)"),
+              QRegularExpression::CaseInsensitiveOption);
+          const QRegularExpressionMatch match = root.match(path);
+          if(match.hasMatch())
+          {
+            const QString value = QProcessEnvironment::systemEnvironment().value(match.captured(1));
+            if(QDir::isAbsolutePath(value))
+              path.replace(0, match.capturedLength(), value);
+          }
+#endif
+          if(path != agentExecutable->text())
+            agentExecutable->setText(path);
+        });
+        connect(browseAgent, &QPushButton::clicked, &dialog, [&]() {
+          const QString file = QFileDialog::getOpenFileName(
+              &dialog, tr("Choose Agent executable"), agentExecutable->text());
+          if(!file.isEmpty())
+            agentExecutable->setText(QDir::toNativeSeparators(file));
+        });
         QTextBrowser *authStatus = new QTextBrowser(agentPage);
         authStatus->setTextInteractionFlags(Qt::TextBrowserInteraction |
                                             Qt::TextSelectableByKeyboard);
@@ -9880,7 +9940,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
         QLabel *agentHint = new QLabel(agentPage);
         agentHint->setWordWrap(true);
         agentForm->addRow(tr("Provider"), agentProvider);
-        agentForm->addRow(tr("Agent command"), agentCommand);
+        agentForm->addRow(tr("Agent command"), commandEditor);
         agentForm->addRow(tr("Process trust"), trustACP);
         agentForm->addRow(tr("Authentication"), authStatus);
         agentForm->addRow(QString(), loginWidget);
@@ -9962,8 +10022,17 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                      : agentProvider->currentData().toString();
         };
         auto selectedProviderMatchesEditingProfile = [&]() {
-          // i18n-ignore: ReplayLab profile JSON field used only for identity comparison.
-          return !editing || existing.value(lit("preset")).toString() == selectedPresetId();
+          return !profileExists || savedPreset == selectedPresetId();
+        };
+        auto agentCommandMatchesSaved = [&]() {
+          if(!profileExists || !selectedProviderMatchesEditingProfile())
+            return false;
+          if(selectedPresetId() == QStringLiteral("custom-acp"))
+            return agentCommand->toPlainText() == savedAgentCommand.join(QLatin1Char('\n'));
+          return agentExecutable->text().trimmed() == savedAgentExecutable;
+        };
+        auto agentCommandTrusted = [&]() {
+          return trustACP->isHidden() || trustACP->isChecked();
         };
         auto updateOutputTokenVisibility = [&]() {
           const bool supported = AIConfiguration::supportsMaximumOutputTokens(
@@ -9972,21 +10041,21 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           apiForm->labelForField(maxOutputTokens)->setVisible(supported);
         };
         auto canFetchSavedAcpModels = [&]() {
-          if(!profileExists || !selectedProviderMatchesEditingProfile() || !trustACP->isChecked() ||
-             presetObject(selectedPresetId()).value(QStringLiteral("protocol")) !=
-                 QStringLiteral("acp"))
-            return false;
-          return agentCommand->toPlainText() == savedAgentCommand.join(QLatin1Char('\n'));
+          return agentCommandMatchesSaved() && agentCommandTrusted() &&
+                 presetObject(selectedPresetId()).value(QStringLiteral("protocol")) ==
+                     QStringLiteral("acp");
         };
         auto updateAgentFetchAvailability = [&]() {
           if(mode->currentData().toString() != QStringLiteral("agent"))
             return;
           const QJsonObject preset = presetObject(selectedPresetId());
           const QString protocol = preset.value(QStringLiteral("protocol")).toString();
-          fetchModels->setEnabled((protocol == QStringLiteral("codex-app-server") &&
-                                   profileExists && selectedProviderMatchesEditingProfile()) ||
+          const bool saved = agentCommandMatchesSaved() && agentCommandTrusted();
+          testModel->setEnabled(saved);
+          fetchModels->setEnabled((protocol == QStringLiteral("codex-app-server") && saved) ||
                                   canFetchSavedAcpModels() ||
                                   (protocol == QStringLiteral("acp") &&
+                                   (!profileExists || saved) &&
                                    preset.value(QStringLiteral("supportsModelDiscovery")).toBool()));
         };
         auto appendModelEfforts = [&](QStringList &arguments) {
@@ -10158,6 +10227,34 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                 apiKey->clear();
               });
         });
+        auto updateAgentTrust = [&](bool restoring) {
+          const QJsonObject preset = presetObject(selectedPresetId());
+          const bool custom = selectedPresetId() == QStringLiteral("custom-acp");
+          const bool manual = !custom && !agentExecutable->text().trimmed().isEmpty();
+          const bool acp = preset.value(QStringLiteral("protocol")) == QStringLiteral("acp");
+          const bool requiresTrust = acp || manual;
+          trustACP->setVisible(requiresTrust);
+          agentForm->labelForField(trustACP)->setVisible(requiresTrust);
+          const bool previouslyTrusted =
+              restoring && agentCommandMatchesSaved() && (!acp || savedAgentTrusted);
+          if(manual || custom)
+          {
+            trustACP->setText(manual ? tr("I trust this Agent executable to run on my computer")
+                                     : tr("I trust this custom ACP command to run as a local process"));
+            trustACP->setToolTip(
+                tr("Review the command before allowing Bread AI to run it."));
+            trustACP->setChecked(previouslyTrusted);
+          }
+          else
+          {
+            trustACP->setText(tr("Run the official %1 command shown above (required)")
+                                  .arg(localizeProviderCatalogField(preset, "title")));
+            trustACP->setToolTip(tr("Bread AI finds the provider's command automatically. "
+                                    "Clear this checkbox to prevent it from running."));
+            trustACP->setChecked(true);
+          }
+          updateAgentFetchAvailability();
+        };
         auto updateProvider = [&]() {
           const QString currentPresetId = selectedPresetId();
           const bool providerSelectionChanged =
@@ -10231,56 +10328,44 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           else
           {
             const bool savedProviderSelected = selectedProviderMatchesEditingProfile();
-            connectSubscription->setEnabled(!editing || savedProviderSelected);
+            connectSubscription->setEnabled(savedProviderSelected);
             const QJsonArray commandArray = preset.value(lit("command")).toArray();
             const bool custom = selectedPresetId() == lit("custom-acp");
-            // The trust confirmation for a built-in preset applies to the exact non-editable
-            // catalog command, so never display a stale legacy profile override as that command.
-            // Custom ACP remains user-owned and must preserve its edited argv during hydration.
-            if(!editing || providerSelectionChanged || !custom)
+            commandEditor->setCurrentWidget(custom ? static_cast<QWidget *>(agentCommand)
+                                                   : builtInCommand);
+            // Legacy commands belong to Custom ACP only. Built-ins accept a reviewed file
+            // path and always obtain their protocol arguments from the provider catalog.
+            if(custom)
             {
-              QStringList commandLines;
-              if(custom && editing &&
-                 existing.value(lit("preset")).toString() == currentPresetId)
+              const QSignalBlocker blocker(agentCommand);
+              agentCommand->setPlainText(savedProviderSelected
+                                             ? savedAgentCommand.join(QLatin1Char('\n'))
+                                             : QString());
+            }
+            else
+            {
+              const QSignalBlocker blocker(agentExecutable);
+              agentExecutable->setText(savedProviderSelected ? savedAgentExecutable : QString());
+              agentExecutable->setPlaceholderText(
+                  tr("Auto-detect %1 or enter the full path").arg(commandArray.at(0).toString()));
+              agentExecutable->setToolTip(
+                  currentPresetId == QStringLiteral("codex")
+                      ? tr("Leave blank to find Codex on PATH or use the CLI included with the "
+                           "Codex desktop app.")
+                      : tr("Leave blank to find the Agent on PATH or in its installation folder."));
+              QStringList arguments;
+              for(int i = 1; i < commandArray.size(); ++i)
               {
-                for(const QJsonValue &part : existing.value(lit("command")).toArray())
-                  commandLines << part.toString();
+                const QString arg = commandArray.at(i).toString();
+                arguments << (arg.isEmpty() ? QStringLiteral("\"\"") : arg);
               }
-              else
-              {
-                for(const QJsonValue &part : commandArray)
-                  commandLines << part.toString();
-              }
-              agentCommand->setPlainText(commandLines.join(QLatin1Char('\n')));
+              agentArguments->setText(
+                  tr("Bread AI adds %1 automatically.").arg(arguments.join(QLatin1Char(' '))));
+              agentArguments->setVisible(!arguments.isEmpty());
             }
             const QString protocol = preset.value(lit("protocol")).toString();
             const QString loginMode = preset.value(lit("subscriptionLoginMode")).toString();
-            const bool builtInACP = protocol == lit("acp") && !custom;
-            agentCommand->setReadOnly(!custom);
-            trustACP->setVisible(protocol == lit("acp"));
-            if(protocol == lit("acp"))
-            {
-              const bool previouslyTrusted =
-                  editing && existing.value(lit("preset")).toString() == selectedPresetId() &&
-                  existing.value(lit("options"))
-                      .toObject()
-                      .value(lit("allow_unsandboxed_agent"))
-                      .toBool();
-              trustACP->setText(
-                  builtInACP
-                      ? tr("Run the official %1 command shown above (required)")
-                            .arg(localizeProviderCatalogField(preset, "title"))
-                      : tr("I trust this custom ACP command to run as a local process"));
-              trustACP->setChecked(builtInACP || previouslyTrusted);
-              trustACP->setToolTip(
-                  builtInACP
-                      ? tr("This confirmation applies only to the exact non-editable command from "
-                           "the built-in provider catalog. The launched Agent remains "
-                           "limited by the per-turn tools and workflow checks. You may "
-                           "uncheck it to prevent the CLI from running.")
-                      : tr("Custom commands are never trusted automatically. Review every "
-                           "argument above before checking this box."));
-            }
+            updateAgentTrust(true);
             loginWidget->setVisible(true);
             authFlow->setVisible(protocol == lit("codex-app-server") ||
                                  selectedPresetId() == lit("copilot-acp"));
@@ -10303,9 +10388,6 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
               if(saveButton)
                 saveButton->setText(tr("Save and Connect"));
             }
-            // Live Agent discovery uses the saved command. A curated list can also be fetched
-            // before saving the connection.
-            updateAgentFetchAvailability();
             modelHint->setText(
                 tr("Bread AI imports model choices exposed by the provider's ACP/app-server "
                    "handshake. If the Agent exposes no standard list, leave this empty to use "
@@ -10412,12 +10494,6 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           if(selectedPresetId() == lit("azure-openai"))
             updateProvider();
         });
-        connect(agentCommand, &QPlainTextEdit::textChanged, &dialog, [&]() {
-          // Trust is granted to the reviewed argv, not to the profile id. Any custom command
-          // change requires a fresh, visible confirmation before it can be saved or launched.
-          if(selectedPresetId() == lit("custom-acp"))
-            trustACP->setChecked(false);
-        });
         connect(models, &QListWidget::itemChanged, &dialog,
                 [&](QListWidgetItem *) { updateDefaultModels(); });
         connect(addModel, &QPushButton::clicked, &dialog, [&]() {
@@ -10433,7 +10509,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           // Testing a model launches the vendor CLI and sends a prompt, so it needs a saved,
           // signed-in connection. The selected list item wins, then the manual box, then the
           // configured default.
-          if(!(profileExists && selectedProviderMatchesEditingProfile()))
+          if(!agentCommandMatchesSaved() || !agentCommandTrusted())
           {
             QMessageBox::information(
                 &dialog, tr("Test Model"),
@@ -10680,6 +10756,13 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                   const bool installed = value.contains(lit("installed"))
                                              ? value.value(lit("installed")).toBool()
                                              : data.value(lit("installed")).toBool(true);
+                  const QString executable =
+                      value.value(QStringLiteral("executable"))
+                          .toString(data.value(QStringLiteral("executable")).toString());
+                  const bool detected = messageId == QStringLiteral("subscription.cli-detected");
+                  if(detected && !executable.isEmpty() && agentExecutable->text().isEmpty())
+                    agentExecutable->setPlaceholderText(
+                        tr("Auto-detected %1").arg(QFileInfo(executable).fileName()));
                   // Preserve a successful connection/test from this UI session unless the backend
                   // provides an explicit positive or negative authentication result.
                   if(!installed)
@@ -10700,10 +10783,12 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                                  "official installation instructions, then try again.")
                             : message;
                   else if(subscriptionAuthenticated)
-                    summary = message.isEmpty() ? tr("Connected and authenticated") : message;
+                    summary = detected || message.isEmpty() ? tr("Connected and authenticated") : message;
                   else
                     summary = message.isEmpty() ? (state.isEmpty() ? tr("Ready to connect") : state)
                                                 : message;
+                  if(detected && !executable.isEmpty())
+                    summary += QLatin1Char('\n') + QDir::toNativeSeparators(executable);
                   QJsonObject account = value.value(lit("account")).toObject();
                   if(account.isEmpty())
                     account = data.value(lit("account")).toObject();
@@ -10714,6 +10799,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                   setDiagnosticStatus(authStatus,
                                       !installed                  ? DiagnosticLevel::Error
                                       : subscriptionAuthenticated ? DiagnosticLevel::Success
+                                      : detected                  ? DiagnosticLevel::Info
                                                                   : DiagnosticLevel::Warning,
                                       summary, state);
                   const QString protocol =
@@ -10734,6 +10820,24 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                 }
               });
         };
+        auto agentCommandEdited = [&]() {
+          ++authStatusGeneration;
+          clearFetchedModelEfforts();
+          updateAgentTrust(false);
+          if(!profileExists || !selectedProviderMatchesEditingProfile())
+            return;
+          if(agentCommandMatchesSaved())
+          {
+            updateAuthStatus();
+            return;
+          }
+          subscriptionAuthenticated = false;
+          connectSubscription->setText(tr("Save and Test"));
+          setDiagnosticStatus(authStatus, DiagnosticLevel::Info,
+                              tr("Save and Test will save this connection and check the new command."));
+        };
+        connect(agentExecutable, &QLineEdit::textChanged, &dialog, agentCommandEdited);
+        connect(agentCommand, &QPlainTextEdit::textChanged, &dialog, agentCommandEdited);
         connect(agentProvider, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
                 &dialog, [&](int) {
                   updateProvider();
@@ -10741,7 +10845,8 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                     updateAuthStatus();
                 });
         startSubscriptionOperation = [&](const QString &operation, const QString &flow) {
-          if(dialogCommandRunning || !profileExists || activeAuthOperation ||
+          if(dialogCommandRunning || !agentCommandMatchesSaved() || !agentCommandTrusted() ||
+             activeAuthOperation ||
              !connectionMutationAllowed(&dialog))
             return;
           // Ignore any read-only status probe that was already in flight. The explicit operation
@@ -10752,7 +10857,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           state->operation = operation;
           state->presetId = selectedPresetId();
           state->agentProviderEnabled = agentProvider->isEnabled();
-          state->agentCommandEnabled = agentCommand->isEnabled();
+          state->agentCommandEnabled = commandEditor->isEnabled();
           state->trustACPEnabled = trustACP->isEnabled();
           state->authFlowEnabled = authFlow->isEnabled();
           state->modelsBoxEnabled = modelsBox->isEnabled();
@@ -10764,7 +10869,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           configureProcess(processObject, existingId, &state->processInformation);
           connectSubscription->setEnabled(false);
           agentProvider->setEnabled(false);
-          agentCommand->setEnabled(false);
+          commandEditor->setEnabled(false);
           trustACP->setEnabled(false);
           authFlow->setEnabled(false);
           modelsBox->setEnabled(false);
@@ -11039,7 +11144,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                   return;
 
                 agentProvider->setEnabled(state->agentProviderEnabled);
-                agentCommand->setEnabled(state->agentCommandEnabled);
+                commandEditor->setEnabled(state->agentCommandEnabled);
                 trustACP->setEnabled(state->trustACPEnabled);
                 authFlow->setEnabled(state->authFlowEnabled);
                 modelsBox->setEnabled(state->modelsBoxEnabled);
@@ -11264,17 +11369,22 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
             subscriptionArguments << lit("--flow") << flow;
           processObject->start(m_CLIPath, subscriptionArguments, QIODevice::ReadWrite);
         };
+        std::function<void(bool)> saveConnection;
         connect(connectSubscription, &QPushButton::clicked, &dialog,
                 [&]() {
                   // A provider selected while editing is not authoritative until profile update
                   // succeeds. Never authenticate the old saved profile under the new UI label.
                   if(!selectedProviderMatchesEditingProfile())
                     return;
-                  if(!profileExists)
+                  if(!agentCommandMatchesSaved())
                   {
-                    QPushButton *saveButton = buttons->button(QDialogButtonBox::Save);
-                    if(saveButton && saveButton->isEnabled())
-                      saveButton->click();
+                    saveConnection(true);
+                    return;
+                  }
+                  if(!agentCommandTrusted())
+                  {
+                    QMessageBox::warning(&dialog, tr("Process trust"),
+                                         tr("Review the Agent command and confirm that you trust it."));
                     return;
                   }
                   startSubscriptionOperation(subscriptionAuthenticated ? lit("test")
@@ -11291,7 +11401,6 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           const QSignalBlocker apiProviderBlocker(apiProvider);
           const QSignalBlocker agentProviderBlocker(agentProvider);
           const QSignalBlocker baseUrlBlocker(baseUrl);
-          const QSignalBlocker commandBlocker(agentCommand);
           const QSignalBlocker modelsBlocker(models);
           const QSignalBlocker authFlowBlocker(authFlow);
 
@@ -11323,11 +11432,6 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           azureVersion->setText(options.value(lit("api_version")).toString());
           vertexProject->setText(options.value(lit("project")).toString());
           vertexLocation->setText(options.value(lit("location")).toString());
-
-          QStringList commandLines;
-          for(const QJsonValue &part : existing.value(lit("command")).toArray())
-            commandLines << part.toString();
-          agentCommand->setPlainText(commandLines.join(QLatin1Char('\n')));
 
           QString savedAuthFlow = options.value(lit("subscription_auth_flow")).toString();
           if(savedAuthFlow.isEmpty())
@@ -11369,7 +11473,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                    .toString() == lit("api-key"))
           refreshCredentialStatus();
 
-        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() {
+        saveConnection = [&](bool testAfterSave) {
           if(dialogCommandRunning || activeAuthOperation || !connectionMutationAllowed(&dialog))
             return;
           const QString displayName = name->text().trimmed();
@@ -11404,18 +11508,11 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                    "do not use this field."));
             return;
           }
-          if(mode->currentData().toString() == lit("agent") &&
-             preset.value(lit("protocol")).toString() == lit("acp") && !trustACP->isChecked())
+          // i18n-ignore: fixed connection kind used for the process trust check.
+          if(mode->currentData().toString() == lit("agent") && !agentCommandTrusted())
           {
-            const bool customACP = presetId == lit("custom-acp");
-            QMessageBox::warning(&dialog, tr("ACP trust required"),
-                                 customACP
-                                     ? tr("Review every custom command argument, then explicitly "
-                                          "check the Process trust box before this local process "
-                                          "can run.")
-                                     : tr("The built-in official CLI was disabled in Process "
-                                          "trust. Check that visible box to allow the exact "
-                                          "non-editable catalog command, or cancel."));
+            QMessageBox::warning(&dialog, tr("Process trust"),
+                                 tr("Review the Agent command and confirm that you trust it."));
             return;
           }
           QStringList enabledModels;
@@ -11435,8 +11532,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           }
 
           const QString id = profileExists ? existingId : internalConnectionId();
-          const bool presetChanged =
-              editing && existing.value(lit("preset")).toString() != presetId;
+          const bool presetChanged = profileExists && savedPreset != presetId;
           const bool usesAPIKey =
               mode->currentData().toString() == lit("model") &&
               preset.value(lit("auth")).toString() == lit("api-key");
@@ -11503,10 +11599,20 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
             const bool customACP = presetId == lit("custom-acp");
             if(!customACP)
             {
-              // Built-in Agent commands are catalog-owned. Clear any legacy profile override so
-              // the immutable command shown above is also the exact command resolved at runtime.
+              const QString path = agentExecutable->text().trimmed();
+              if(!path.isEmpty() && (!QFileInfo(path).isAbsolute() || !QFileInfo(path).isFile()))
+              {
+                QMessageBox::warning(&dialog, tr("Agent command"),
+                                     tr("Choose an executable file or clear the path to use "
+                                        "automatic detection."));
+                agentExecutable->setFocus();
+                return;
+              }
+              // Keep the reviewed path separate from untrusted legacy argv.
               // i18n-ignore: internal CLI flag and empty JSON argv; never shown as UI text.
               arguments << lit("--command-json") << lit("[]");
+              arguments << QStringLiteral("--option")
+                        << (QStringLiteral("trusted_agent_executable=") + path);
             }
             const bool supportsAuthFlow =
                 protocol == lit("codex-app-server") || presetId == lit("copilot-acp");
@@ -11563,7 +11669,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
           runCLIAsync(
               arguments, QByteArray(), 10000, &dialog,
               [&, controls, id, chosenDefault, usesAPIKey, typedAPIKey, rememberCredential, keyToStore,
-               makeActive](int saveExit, const QByteArray &, const QString &saveError, bool) {
+               makeActive, testAfterSave](int saveExit, const QByteArray &, const QString &saveError, bool) {
                 if(saveExit != 0)
                 {
                   finishDialogCommand(controls);
@@ -11576,7 +11682,7 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                 const auto completeProfileSave =
                     [&, controls, id, chosenDefault, usesAPIKey, typedAPIKey, rememberCredential,
                      keyToStore,
-                     makeActive](bool credentialUpdated, const QString &credentialWarning) {
+                     makeActive, testAfterSave](bool credentialUpdated, const QString &credentialWarning) {
                       if(rememberCredential && !keyToStore.isEmpty())
                       {
                         if(credentialUpdated)
@@ -11611,15 +11717,22 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                         m_ActiveProfile = id;
                         m_ActiveModel = chosenDefault;
                       }
-                      if(!profileExists &&
+                      if((!profileExists || testAfterSave) &&
                          mode->currentData().toString() == QStringLiteral("agent"))
                       {
+                        const bool added = !profileExists;
                         existingId = id;
                         profileExists = true;
-                        profileSavedDuringDialog = true;
+                        profileSavedDuringDialog = profileSavedDuringDialog || added;
+                        savedPreset = selectedPresetId();
+                        savedAgentTrusted = true;
                         savedAgentCommand = agentCommand->toPlainText().split(QLatin1Char('\n'));
+                        savedAgentExecutable = agentExecutable->text().trimmed();
+                        if(!added)
+                          refreshPageProfiles(id);
                         updateProvider();
-                        startSubscriptionOperation(QStringLiteral("connect"),
+                        startSubscriptionOperation(added ? QStringLiteral("connect")
+                                                         : QStringLiteral("test"),
                                                    authFlow->currentData().toString());
                         return;
                       }
@@ -11655,7 +11768,8 @@ QWidget *AIAssistant::CreateSettingsPage(QWidget *parent)
                   completeProfileSave(true, QString());
                 }
               });
-        });
+        };
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() { saveConnection(false); });
 
         dialog.exec();
         dialogClosing = true;
