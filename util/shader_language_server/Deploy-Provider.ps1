@@ -24,13 +24,18 @@ $ErrorActionPreference = $previousErrorAction
 if ($verified) { exit 0 }
 if ($VerifyOnly) { throw "The packaged Shader language server or its licenses are missing or changed." }
 if (-not $ArchivePath) { $ArchivePath = $env:BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE }
-if (-not $ArchivePath) {
-    $ArchivePath = Join-Path $env:LOCALAPPDATA "Bread\provider-cache\slang-$($manifest.version)-$($manifest.platform).zip"
+if (-not $ArchivePath -and $env:LOCALAPPDATA) {
+    $cached = Join-Path $env:LOCALAPPDATA "Bread\provider-cache\slang-$($manifest.version)-$($manifest.platform).zip"
+    if (Test-Path -LiteralPath $cached -PathType Leaf) { $ArchivePath = $cached }
 }
-if (-not (Test-Path -LiteralPath $ArchivePath)) {
-    throw "Pinned Shader language-server archive is unavailable. Download $($manifest.archive_url), then run Deploy-Provider.ps1 -ApplicationDirectory `"$application`" -ArchivePath <archive>. Builds never download dependencies silently."
+if ($ArchivePath) {
+    if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
+        throw "Configured Shader language-server archive does not exist: $ArchivePath"
+    }
+    & $python $script --archive $ArchivePath --application $application
+} else {
+    & $python $script --from-repository --application $application
 }
-& $python $script --archive $ArchivePath --application $application
 if ($LASTEXITCODE -ne 0) { throw "Shader language-server deployment failed (exit $LASTEXITCODE)." }
 & $python $script --application $application --verify-only
 if ($LASTEXITCODE -ne 0) { throw "Shader language-server verification failed (exit $LASTEXITCODE)." }

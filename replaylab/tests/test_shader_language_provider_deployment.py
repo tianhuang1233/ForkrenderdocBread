@@ -3,7 +3,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -77,3 +81,53 @@ def test_packaging_verification_rejects_incomplete_runtime_or_license(tmp_path, 
     (target / removed).unlink()
     with pytest.raises(FileNotFoundError):
         deploy_module.verify(app, manifest)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native build target")
+def test_native_build_restores_only_the_locked_provider_without_a_local_zip(tmp_path):
+    # Reproduce a fresh checkout without touching the developer's cache or build outputs.
+    repo = _MODULE_PATH.parents[2]
+    inputs = Path("replaylab/dependencies")
+    lock = inputs / "inputs.lock.json"
+    records = json.loads((repo / lock).read_text(encoding="utf-8"))["archives"]
+    provider = next(r for r in records if r["id"] == "shader-language-server")
+    script = Path("util/shader_language_server/Deploy-Provider.ps1")
+    for relative in [script, script.with_name("provider.json"), script.with_name("deploy_provider.py"),
+                     Path("replaylab/packaging/restore_dependencies.py"),
+                     Path("replaylab/packaging/build_fs.py"), Path("replaylab/packaging/file_hashes.py"),
+                     lock, *(inputs / part["path"] for part in provider["parts"])]:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / relative, tmp_path / relative)
+
+    app = tmp_path / "x64/Release"
+    env = dict(os.environ, LOCALAPPDATA=str(tmp_path / "local"), BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE="")
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+
+    def run(*args):
+        return subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                               "-File", str(tmp_path / script), "-ApplicationDirectory", str(app),
+                               *args], env=env, cwd=tmp_path, capture_output=True, timeout=60)
+
+    assert run("-VerifyOnly").returncode != 0
+    assert run("-ArchivePath", str(tmp_path / "missing.zip")).returncode != 0
+    env["BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE"] = str(tmp_path / "missing.zip")
+    assert run().returncode != 0
+    del env["BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE"]
+    assert not app.exists()
+    assert not (tmp_path / inputs / provider["path"]).exists()
+    result = run()
+    assert result.returncode == 0, result.stderr
+    target = app / "integrations/shader-language-server"
+    manifest = json.loads((repo / script.with_name("provider.json")).read_text(encoding="utf-8"))
+    expected = {"provider.json", *manifest["license_files"], *(f["destination"] for f in manifest["files"])}
+    assert {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()} == expected
+    binary = target / "slangd.exe"
+    stamp = binary.stat().st_mtime_ns
+    assert run("-VerifyOnly").returncode == 0
+    license_file = target / "LICENSE"
+    license_file.write_bytes(b"damaged")
+    assert run("-VerifyOnly").returncode != 0
+    assert license_file.read_bytes() == b"damaged"
+    assert run().returncode == 0
+    assert binary.stat().st_mtime_ns == stamp
+    assert run("-VerifyOnly").returncode == 0

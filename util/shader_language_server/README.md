@@ -5,11 +5,11 @@ HLSL/GLSL/Slang definition navigation. `provider.json` pins the release archive,
 binary hashes and license. The provider runs separately from the UI process and
 does not compile or apply replay replacements.
 
-Download the official archive URL in the manifest, then deploy it without adding
-anything to PATH or changing the user's language-server setting:
+Visual Studio x64 builds deploy the provider into each configuration's output
+directory. To run the same offline deployment manually, use the repository root.
 
 ```powershell
-python util/shader_language_server/deploy_provider.py --archive C:/absolute/path/slang-2026.20-windows-x86_64.zip --application x64/Development
+./util/shader_language_server/Deploy-Provider.ps1 -ApplicationDirectory ./x64/Release
 ```
 
 The script checks the complete archive before writing and installs only the
@@ -21,10 +21,14 @@ tools are needed by this feature.
 
 Normal x64 native builds run the independent `DeployShaderLanguageServer` target,
 including builds with `SkipReplayLabRuntime=true`. The target verifies an existing
-installation first, then repairs missing files using the pinned local archive at
-`%LOCALAPPDATA%/Bread/provider-cache/` or `BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE`.
-It does not download during a build. The ZIP packager verifies all runtime and
-license hashes. The MSI harvest includes the full `integrations/` tree, covering
+installation first. To repair it, the script uses an official Slang ZIP supplied
+by `-ArchivePath` or `BREAD_SHADER_LANGUAGE_SERVER_ARCHIVE`, then checks
+`%LOCALAPPDATA%/Bread/provider-cache/` if neither is set. An invalid archive
+fails the build. With no supplied or cached ZIP, Python 3.12 restores only the
+`shader-language-server` input from the repository's locked archive parts.
+No network access is needed. `-VerifyOnly` never installs or repairs files.
+The ZIP packager verifies all runtime and license hashes. The MSI harvest
+includes the full `integrations/` tree, covering
 both this provider and the canonical built-in Python bridge.
 
 Run the real protocol probe after a provider update:
