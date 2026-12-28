@@ -2388,41 +2388,44 @@ HRESULT WrappedID3D12Device::CreateSharedHandle(ID3D12DeviceChild *pObject,
   return m_pDevice->CreateSharedHandle(Unwrap(pObject), pAttributes, Access, Name, pHandle);
 }
 
-template <typename SerialiserType>
+// Separate overloads keep the writer from referencing the read-only SkipCurrentChunk at /Od.
 bool WrappedID3D12Device::Serialise_DynamicDescriptorCopies(
-    SerialiserType &ser, const rdcarray<DynamicDescriptorCopy> &DescriptorCopies)
+    WriteSerialiser &ser, const rdcarray<DynamicDescriptorCopy> &DescriptorCopies)
 {
-  bool cacheRouting = false;
-  if(IsReplayingAndReading())
-    cacheRouting =
-        m_Queue && !ser.IsStructurising() && m_Queue->GetCommandData()->m_ActionCallback == NULL &&
-        (IsActiveReplaying(m_State)
-             ? m_ReplayDescriptorDecodeCacheAllowed
-             : (!ShouldUseConservativeReplaySync(true) &&
-                Process::GetEnvVariable("RENDERDOC_D3D12_DISABLE_DESCRIPTOR_DECODE_CACHE") != "1"));
-  const uint64_t offset = m_Queue ? m_Queue->GetCommandData()->m_CurChunkOffset : 0;
-  if(IsReplayingAndReading())
+  SERIALISE_ELEMENT(DescriptorCopies);
+  return true;
+}
+
+bool WrappedID3D12Device::Serialise_DynamicDescriptorCopies(
+    ReadSerialiser &ser, const rdcarray<DynamicDescriptorCopy> &DescriptorCopies)
+{
+  const bool cacheRouting =
+      IsReplayMode(m_State) && m_Queue && !ser.IsStructurising() &&
+      m_Queue->GetCommandData()->m_ActionCallback == NULL &&
+      (IsActiveReplaying(m_State)
+           ? m_ReplayDescriptorDecodeCacheAllowed
+           : (!ShouldUseConservativeReplaySync(true) &&
+              Process::GetEnvVariable("RENDERDOC_D3D12_DISABLE_DESCRIPTOR_DECODE_CACHE") != "1"));
+  const uint64_t offset = cacheRouting ? m_Queue->GetCommandData()->m_CurChunkOffset : 0;
+  if(cacheRouting && IsActiveReplaying(m_State))
   {
-    if(cacheRouting && IsActiveReplaying(m_State))
+    auto found = m_ReplayDescriptorCopyCache.find(offset);
+    if(found != m_ReplayDescriptorCopyCache.end())
     {
-      auto found = m_ReplayDescriptorCopyCache.find(offset);
-      if(found != m_ReplayDescriptorCopyCache.end())
-      {
-        m_ReplayDescriptorCopyCacheHits++;
-        // The frame stream is immutable and this complete chunk contains only DescriptorCopies.
-        // Execute every ordered copy against current live descriptor values, exactly as below.
-        ser.SkipCurrentChunk();
-        SERIALISE_CHECK_READ_ERRORS();
-        return ApplyReplayDescriptorCopies(found->second);
-      }
-      m_ReplayDescriptorCopyCacheMisses++;
+      m_ReplayDescriptorCopyCacheHits++;
+      // The frame stream is immutable and this complete chunk contains only DescriptorCopies.
+      // Execute every ordered copy against current live descriptor values, exactly as below.
+      ser.SkipCurrentChunk();
+      SERIALISE_CHECK_READ_ERRORS();
+      return ApplyReplayDescriptorCopies(found->second);
     }
+    m_ReplayDescriptorCopyCacheMisses++;
   }
   SERIALISE_ELEMENT(DescriptorCopies);
 
   SERIALISE_CHECK_READ_ERRORS();
 
-  if(IsReplayingAndReading())
+  if(IsReplayMode(m_State))
   {
     static const uint64_t maxRoutingBytes = 64ULL * 1024 * 1024;
     const uint64_t bytes = DescriptorCopies.size() * sizeof(DynamicDescriptorCopy);
@@ -3034,8 +3037,6 @@ INSTANTIATE_FUNCTION_SERIALISED(void, WrappedID3D12Device, CreateCommandSignatur
                                 const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
                                 ID3D12RootSignature *pRootSignature, REFIID riid,
                                 void **ppvCommandSignature);
-INSTANTIATE_FUNCTION_SERIALISED(void, WrappedID3D12Device, DynamicDescriptorCopies,
-                                const rdcarray<DynamicDescriptorCopy> &DescriptorCopies);
 
 #if ENABLED(ENABLE_UNIT_TESTS)
 

@@ -1466,8 +1466,9 @@ public:
 
   template <typename SerialiserType>
   bool Serialise_DynamicDescriptorWrite(SerialiserType &ser, const DynamicDescriptorWrite *write);
-  template <typename SerialiserType>
-  bool Serialise_DynamicDescriptorCopies(SerialiserType &ser,
+  bool Serialise_DynamicDescriptorCopies(WriteSerialiser &ser,
+                                         const rdcarray<DynamicDescriptorCopy> &DescriptorCopies);
+  bool Serialise_DynamicDescriptorCopies(ReadSerialiser &ser,
                                          const rdcarray<DynamicDescriptorCopy> &DescriptorCopies);
   bool ApplyReplayDescriptorCopies(const rdcarray<DynamicDescriptorCopy> &copies);
   void AuditReplayDescriptorDecodeCache();
