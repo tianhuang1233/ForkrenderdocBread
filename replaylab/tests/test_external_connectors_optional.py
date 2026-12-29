@@ -218,7 +218,7 @@ def test_codex_process_hardening_keeps_read_only_workspace_tools() -> None:
         assert override in rendered
     assert "mcp_servers.Bread" not in rendered
     assert "agents.enabled=" not in rendered
-    assert "tools.view_image=" not in rendered
+    assert "tools.view_image" not in rendered
 
 
 @pytest.mark.asyncio

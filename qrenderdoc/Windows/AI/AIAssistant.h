@@ -177,6 +177,12 @@ private:
     QVector<AIChatMessage> messages;
     QSet<QString> incompleteHistoryMessageIds;
     ClarificationPrompt clarification;
+  // Per-conversation AI boost: 0 = off (default), 1 = on. Persisted with the conversation so a
+  // reopened thread keeps the operator's choice.
+  int boostOverride = 0;
+  // Which capture this conversation belongs to. Empty means it belongs to no capture: those
+  // threads live in the global store and are shown whichever capture is open.
+  QString captureKey;
   };
 
   struct PendingChat
@@ -253,6 +259,7 @@ private:
   void refreshConversationList();
   void refreshPendingChats();
   void createConversation();
+  ConversationThread newConversation() const;
   void deleteConversation(const QString &conversationId = QString());
   void forgetDeletedTask(const QString &taskId);
   void toggleConversationPinned(const QString &conversationId);
@@ -286,12 +293,15 @@ private:
 
   void loadConversations();
   void saveConversations();
+  void saveConversationScope(const QString &capturePath);
   void scheduleConversationSave();
   void resetConversations();
   QJsonObject conversationToJSON(const ConversationThread &thread, int *remainingChars) const;
   bool conversationFromJSON(const QJsonObject &object, ConversationThread &thread) const;
 
   void updateCaptureStatus();
+  void updateBoostButton();
+  void toggleConversationBoost();
   void showShaderIntentMenu(QWidget *anchor);
   void clearCaptureTasks();
   void chooseAttachmentFiles();
@@ -312,7 +322,9 @@ private:
 
   QString findAgentCLI() const;
   QString findBridgeInstance() const;
-  bool findBridgeBinding(QString *instanceId, QString *captureSessionId) const;
+  // A marked request can wait for its known capture session to publish a fresh heartbeat.
+  bool findBridgeBinding(QString *instanceId, QString *captureSessionId,
+                         const QString &expectedAnnotationSession = QString()) const;
   QString taskEventRoot() const;
   QString activeConversationTaskId() const;
   void configureProcess(QProcess *process, const QString &credentialProfile,
@@ -467,6 +479,12 @@ private:
   QHBoxLayout *m_AttachmentLayout = NULL;
   QPushButton *m_AddAttachment = NULL;
   QPushButton *m_AnnotateRT = NULL;
+  // Per-conversation boost toggle, placed right of the annotate button.
+  QPushButton *m_BoostButton = NULL;
+  // Snapshot of the conversation boost flag taken when a chat process is launched.
+  bool m_BoostForNextProcess = false;
+  // -1 = follow the global switch (no env passed), 0/1 = explicit per-conversation choice.
+  int m_BoostOverrideForNextProcess = -1;
   QPlainTextEdit *m_Prompt = NULL;
   QToolButton *m_TaskProgress = NULL;
   QMenu *m_TaskProgressMenu = NULL;
@@ -478,6 +496,9 @@ private:
   QTimer *m_EventTimer = NULL;
   QTimer *m_ConnectionStatusTimer = NULL;
   QTimer *m_ConversationSaveTimer = NULL;
+  // Wall-clock of the last completed full-transcript snapshot. Used to rate-limit the
+  // trailing-edge save debounce so task-driven mutations stop stacking encodes.
+  qint64 m_LastConversationSaveMs = 0;
   QTimer *m_ConversationRenderTimer = NULL;
   QTimer *m_ChatContextFreezeTimer = NULL;
   QString m_CLIPath;
@@ -580,5 +601,6 @@ private:
   bool m_LoadingConversations = false;
   // Set when this capture's conversation store could not be read. The store is then
   // never written, so a transient read failure cannot destroy the stored history.
-  bool m_ConversationStoreReadOnly = false;
+  bool m_GlobalConversationStoreReadOnly = false;
+  bool m_CaptureConversationStoreReadOnly = false;
 };

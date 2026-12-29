@@ -36,6 +36,7 @@
 #include <QXmlStreamReader>
 #include "Code/BackgroundProcess.h"
 #include "Code/QRDUtils.h"
+#include "Code/UpdateProxy.h"
 #include "ui_UpdateDialog.h"
 
 #if defined(Q_OS_WIN)
@@ -100,28 +101,23 @@ bool BreadRelease::InstallationInProgress()
 QString BreadRelease::InstalledVersion()
 {
   const QDir app(QCoreApplication::applicationDirPath());
-  QFile manifest(
-      app.filePath(lit("RenderDocBread.manifest.json")));    // i18n-ignore: Release manifest key,
-                                                             // marker or schema identifier.
-  if(!app.exists(lit("RenderDocBread.portable")) ||          // i18n-ignore: GitHub API value.
-     !manifest.open(
-         QIODevice::ReadOnly))    // i18n-ignore: Release manifest key, marker or schema identifier.
-    return QString();
+  // Package layout identifiers include the temporary BreadUltra naming.
+  const QStringList products{QLatin1String("RenderDocBread"), QLatin1String("BreadUltra")};
+  for(const QString &product : products)
+  {
+    QFile manifest(app.filePath(product + QLatin1String(".manifest.json")));
+    if(!app.exists(product + QLatin1String(".portable")) || !manifest.open(QIODevice::ReadOnly))
+      continue;
 
-  const QJsonObject package = QJsonDocument::fromJson(manifest.readAll()).object();
-  const QString version =
-      package
-          .value(lit("breadVersion"))    // i18n-ignore: GitHub API value.
-          .toString();    // i18n-ignore: Release manifest key, marker or schema identifier.
-  if(package.value(lit("schema")).toString() ==
-         lit("renderdocbread-release/v1") &&    // i18n-ignore: Release manifest key, marker or schema identifier.
-     package.value(lit("product")).toString() ==
-         lit("RenderDocBread") &&    // i18n-ignore: Release manifest key, marker or schema identifier.
-     package.value(lit("platform")).toString() ==
-         lit("windows-x64") &&    // i18n-ignore: Release manifest key, marker or schema identifier.
-     package.value(lit("profile")).toString() == lit("standard") &&
-     IsReleaseVersion(version))    // i18n-ignore: Release manifest key, marker or schema identifier.
-    return version;
+    const QJsonObject package = QJsonDocument::fromJson(manifest.readAll()).object();
+    const QString version = package.value(QLatin1String("breadVersion")).toString();
+    if(package.value(QLatin1String("schema")).toString() == QLatin1String("renderdocbread-release/v1") &&
+       package.value(QLatin1String("product")).toString() == product &&
+       package.value(QLatin1String("platform")).toString() == QLatin1String("windows-x64") &&
+       package.value(QLatin1String("profile")).toString() == QLatin1String("standard") &&
+       IsReleaseVersion(version))
+      return version;
+  }
 
   return QString();
 }
@@ -149,9 +145,10 @@ BreadRelease BreadRelease::FromGitHub(const QByteArray &json)
   release.notesText = info.value(lit("body")).toString();    // i18n-ignore: GitHub release API
                                                              // field, path or validation pattern.
 
-  const QRegularExpression namePattern(
-      lit("^RenderDocBread-[0-9][0-9.-]*-win-x64\\.zip$"));    // i18n-ignore: GitHub release API
-                                                               // field, path or validation pattern.
+  const QString archiveSuffix =
+      QLatin1Char('-') + release.version + QLatin1String("-win-x64.zip");
+  const QString canonicalArchive = QLatin1String("RenderDocBread") + archiveSuffix;
+  const QString transitionalArchive = QLatin1String("BreadUltra") + archiveSuffix;
   const QRegularExpression digestPattern(
       lit("^sha256:([0-9a-f]{64})$"));    // i18n-ignore: GitHub API value.
   for(const QJsonValue &value :
@@ -171,7 +168,7 @@ BreadRelease BreadRelease::FromGitHub(const QByteArray &json)
     const double size =
         asset.value(lit("size")).toDouble(-1);    // i18n-ignore: GitHub release API
                                                   // field, path or validation pattern.
-    if(namePattern.match(name).hasMatch() &&
+    if((name == canonicalArchive || name == transitionalArchive) &&
        asset.value(lit("state")).toString() ==    // i18n-ignore: update protocol.
            lit("uploaded") &&                     // i18n-ignore: GitHub API value.
        asset.value(lit("browser_download_url")).toString() == url &&
@@ -196,12 +193,6 @@ namespace
 {
 using ReleaseReply = std::function<void(QByteArray, QString)>;
 constexpr qint64 MaxUnlistedArchiveBytes = 2LL * 1024 * 1024 * 1024;
-
-bool HasProxyEnvironment()
-{
-  return !qgetenv("HTTPS_PROXY").isEmpty() || !qgetenv("https_proxy").isEmpty() ||
-         !qgetenv("ALL_PROXY").isEmpty() || !qgetenv("all_proxy").isEmpty();
-}
 
 bool IsTransientCurlError(int code)
 {
@@ -255,7 +246,7 @@ void FetchMetadata(QObject *owner, const QUrl &url, QStringList options, Release
       [process, complete, url, options, attempt = 0](int code, QProcess::ExitStatus status) mutable {
         const QByteArray data = process->readAllStandardOutput();
         const QString error = QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
-        const bool proxy = HasProxyEnvironment();
+        const bool proxy = UpdateProxy::HasProxy(process->processEnvironment());
         const bool direct = proxy && attempt == 0;
         const bool retryPublic = status == QProcess::NormalExit && IsTransientCurlError(code) &&
                                  attempt < (proxy ? 2 : 1) &&
@@ -274,7 +265,8 @@ void FetchMetadata(QObject *owner, const QUrl &url, QStringList options, Release
         else
           complete(QByteArray(), error.isEmpty() ? process->errorString() : error);
       });
-  Request(process, url, options, false);
+  UpdateProxy::Resolve(process, url,
+                       [process, url, options]() { Request(process, url, options, false); });
 }
 
 QString FeedNotes(const QByteArray &data, const QUrl &releasePage)
@@ -545,8 +537,8 @@ void UpdateDialog::DownloadFailed(const QString &error)
 void UpdateDialog::on_update_clicked()
 {
   if(RDDialog::question(
-         this, tr("Update RenderDocBread"),
-         tr("Download and install this update? RenderDocBread will close and "
+         this, tr("Update BreadUltra"),
+         tr("Download and install this update? BreadUltra will close and "
             "restart after the download. Save any work in progress before continuing."),
          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
     return;
@@ -569,7 +561,7 @@ void UpdateDialog::on_update_clicked()
   ui->update->setEnabled(false);
   m_DownloadAttempts = 0;
   m_DownloadTimer.start();
-  StartDownload();
+  UpdateProxy::Resolve(m_Download, m_Release.download, [this]() { StartDownload(); });
 }
 
 void UpdateDialog::StartDownload()
@@ -577,7 +569,8 @@ void UpdateDialog::StartDownload()
   if(!isVisible())
     return;
 
-  const bool direct = ++m_DownloadAttempts == 2 && HasProxyEnvironment();
+  const bool direct =
+      ++m_DownloadAttempts == 2 && UpdateProxy::HasProxy(m_Download->processEnvironment());
   m_ProgressTimer->start();
   const QString archive = m_Staging->filePath(QLatin1String("update.zip"));
   const qint64 offset = QFileInfo(archive).size();
@@ -604,8 +597,8 @@ bool UpdateDialog::StartInstaller(const QTemporaryDir &staging, const QString &i
 
   // Pass the active UI language to the independent Windows installer.
   const QJsonObject progress{
-      {QLatin1String("title"), tr("Installing RenderDocBread update")},
-      {QLatin1String("waiting"), tr("Waiting for RenderDocBread to close...")},
+      {QLatin1String("title"), tr("Installing BreadUltra update")},
+      {QLatin1String("waiting"), tr("Waiting for BreadUltra to close...")},
       {QLatin1String("verify"), tr("Verifying the downloaded package...")},
       {QLatin1String("extract"), tr("Extracting and verifying update files...")},
       {QLatin1String("close"), tr("Closing background processes...")},

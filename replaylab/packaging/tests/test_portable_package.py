@@ -106,6 +106,14 @@ def test_full_assembler_core_default_ignores_installed_optional_and_unknown_tool
     application = tmp_path / "installed"; application.mkdir()
     runtime = tmp_path / "runtime"; runtime.mkdir()
     gui = tmp_path / "gui.exe"; gui.write_bytes(b"gui")
+    gui.with_name("RenderDocBread.exe").write_bytes(b"launcher")
+    gui.with_name("BreadCore.dll").write_bytes(b"core")
+    provider = application / "integrations/shader-language-server"
+    provider.mkdir(parents=True)
+    cache = provider / "slang-glsl-module.bin"
+    cache.write_bytes(b"sealed cache")
+    (provider / "slang-compiler.dll").write_bytes(b"compiler")
+    (provider / "other.bin").write_bytes(b"data")
     crt = tmp_path / "crt"; crt.mkdir()
     (crt / "vcruntime140.dll").write_bytes(b"fixture CRT")
     uex = tmp_path / "uex"; uex.mkdir()
@@ -122,8 +130,12 @@ def test_full_assembler_core_default_ignores_installed_optional_and_unknown_tool
         path.parent.mkdir(parents=True, exist_ok=True); path.write_text("unrequested")
     monkeypatch.setattr(package, "audit", lambda *a: None)  # Real audits run against the actual release.
     monkeypatch.setattr(package, "verify_compilers", lambda *a: None)
-    monkeypatch.setattr(package, "smoke", lambda *a: None)
-    config = {"rootFiles": [], "directories": [], "toolFiles": [], "toolDirectories": [],
+    def smoke(root):
+        # A tool can recreate its cache after staging.
+        (root / cache.relative_to(application)).write_bytes(b"regenerated")
+
+    monkeypatch.setattr(package, "smoke", smoke)
+    config = {"rootFiles": ["BreadCore.dll"], "directories": [], "toolFiles": [], "toolDirectories": [],
               "product": "RenderDocBread", "platform": "windows-x64"}
     result = package.assemble(application, gui, runtime, uex, crt, tmp_path / "dist", config)
     receipts = list((tmp_path / "dist").glob("RenderDocBread-audit-*.json"))
@@ -132,6 +144,16 @@ def test_full_assembler_core_default_ignores_installed_optional_and_unknown_tool
     assert receipt["passed"] is True and receipt["breadVersion"] == "test"
     assert receipt["mode"] == "package" and receipt["profile"] == "core"
     with zipfile.ZipFile(result) as archive:
+        relative = cache.relative_to(application).as_posix()
+        assert cache.read_bytes() == b"sealed cache"
+        assert "RenderDocBread/" + relative not in archive.namelist()
+        manifest = json.loads(archive.read("RenderDocBread/RenderDocBread.manifest.json"))
+        assert relative not in {item["path"] for item in manifest["files"]}
+        assert archive.read("RenderDocBread/integrations/shader-language-server/slang-compiler.dll") == b"compiler"
+        assert archive.read("RenderDocBread/integrations/shader-language-server/other.bin") == b"data"
+        assert archive.read("RenderDocBread/RenderDocBread.exe") == b"launcher"
+        assert archive.read("RenderDocBread/RdcBread.exe") == b"gui"
+        assert archive.read("RenderDocBread/renderdoc.dll") == b"core"
         assert archive.read("RenderDocBread/vcruntime140.dll") == b"fixture CRT"
         assert archive.read("RenderDocBread/replaylab/tools/unpackers/uex/vcruntime140.dll") == b"fixture CRT"
         assert not any("/capabilities/" in n or "/portable-skills/" in n or "/unrequested-plugin/" in n for n in archive.namelist())
@@ -143,7 +165,10 @@ def test_full_assembler_core_default_ignores_installed_optional_and_unknown_tool
 def test_command_line_requires_standard_functions_unless_minimal_is_explicit(tmp_path, monkeypatch, minimal):
     captured = []
     config = tmp_path / "package.json"
-    package.write_json(config, {"standardCapabilitiesDirectory": "replaylab/output/verified-standard"})
+    config_contents = package.load_policy()
+    del config_contents["standardCapabilitiesInput"]
+    config_contents["standardCapabilitiesDirectory"] = "replaylab/output/verified-standard"
+    package.write_json(config, config_contents)
     argv = ["package_portable.py", "--config", str(config)]
     for name in ("application", "gui", "runtime", "crt", "destination", "unity-mcp"):
         argv.extend(["--" + name, str(tmp_path)])
@@ -207,11 +232,11 @@ def test_frozen_vendor_metadata_audit_still_rejects_local_paths():
 
 @pytest.mark.parametrize("version", [None, "1.13", "01.13.129", "1.13.129-rc.1", "2147483648.0.0"])
 def test_standard_update_rejects_unsupported_versions(version):
-    config = package.read_json(package.REPO / "replaylab/packaging/RenderDocBread.package.json")
+    config = package.read_json(package.REPO / "replaylab/packaging/BreadUltra.package.json")
     with pytest.raises(ValueError, match="standard release"):
         package.standard_update_archive_name(config, version)
 
 
 def test_standard_update_archive_uses_release_version():
-    config = package.read_json(package.REPO / "replaylab/packaging/RenderDocBread.package.json")
+    config = package.read_json(package.REPO / "replaylab/packaging/BreadUltra.package.json")
     assert package.standard_update_archive_name(config, "1.13.129") == "RenderDocBread-1.13.129-win-x64.zip"

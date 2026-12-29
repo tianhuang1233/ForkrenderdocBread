@@ -66,7 +66,9 @@ def test_compact_rewrite_removes_old_payload_and_preserves_exact_dependency_inve
 
     monkeypatch.setattr(release, "verify", verify_public)
     base = tmp_path / "base.zip"
+    cache = "integrations/shader-language-server/slang-glsl-module.bin"
     files = {release.CAPS + item["path"]: b"old", "unchanged.dll": b"native", "replaylab/skills/obsolete.txt": b"obsolete",
+             cache: b"old cache", "other/slang-glsl-module.bin": b"unrelated",
              "replaylab/bread-host-support/obsolete.dll": b"obsolete",
              "pymodules/renderdoc.pyd": b"previous native bindings", "renderdoc.dll": b"previous replay core"}
     manifest = {"files": [{"path": p, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()} for p, v in files.items()]}
@@ -78,6 +80,7 @@ def test_compact_rewrite_removes_old_payload_and_preserves_exact_dependency_inve
     runtime = tmp_path / "runtime"; runtime.mkdir()
     _fake_runtime(runtime)
     gui = tmp_path / "gui.exe"; gui.write_bytes(b"gui")
+    gui.with_name("RenderDocBread.exe").write_bytes(b"launcher")
     bindings = tmp_path / "renderdoc.pyd"; bindings.write_bytes(b"current native bindings")
     core = tmp_path / "renderdoc.dll"; core.write_bytes(b"current replay core")
     output = tmp_path / "result.zip"
@@ -87,6 +90,10 @@ def test_compact_rewrite_removes_old_payload_and_preserves_exact_dependency_inve
             assert z.read(release.PREFIX + "replaylab/skills/capture-check/" + relative) == content.encode("utf-8")
         assert release.PREFIX + release.CAPS + item["path"] not in z.namelist()
         assert z.read(release.PREFIX + "unchanged.dll") == b"native"
+        assert release.PREFIX + cache not in z.namelist()
+        manifest = json.loads(z.read(release.PREFIX + release.RELEASE_MANIFEST))
+        assert cache not in {item["path"] for item in manifest["files"]}
+        assert z.read(release.PREFIX + "other/slang-glsl-module.bin") == b"unrelated"
         assert z.read(release.PREFIX + "pymodules/renderdoc.pyd") == bindings.read_bytes()
         assert z.read(release.PREFIX + "renderdoc.dll") == core.read_bytes()
         assert not any("obsolete" in name for name in z.namelist())
@@ -113,6 +120,7 @@ def test_core_rewrite_omits_all_optional_bytes_but_keeps_unity_and_core_tools(tm
     runtime = tmp_path / "runtime"; runtime.mkdir()
     _fake_runtime(runtime)
     gui = tmp_path / "gui.exe"; gui.write_bytes(b"gui")
+    gui.with_name("RenderDocBread.exe").write_bytes(b"launcher")
     output = tmp_path / "core.zip"
     result = release.compose(base, None, runtime, gui, output)
     with zipfile.ZipFile(output) as z:

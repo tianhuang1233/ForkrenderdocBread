@@ -10,6 +10,21 @@ param(
 )
 
 Set-StrictMode -Version Latest
+# .NET Framework builds ProcessStartInfo.EnvironmentVariables as a case-insensitive
+# StringDictionary. When the parent process holds both NO_PROXY and no_proxy (mixed-case
+# duplicates are legal in the Windows environment block), every Start-Process throws
+# "An item with the same key has already been added: 'no_proxy'". Normalizing here keeps the
+# build self-contained instead of depending on how the caller's shell happens to be configured.
+foreach ($proxyName in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')) {
+    try {
+        $value = [Environment]::GetEnvironmentVariable($proxyName, 'Process')
+        if ($null -ne $value) {
+            [Environment]::SetEnvironmentVariable($proxyName, $null, 'Process')
+        }
+    } catch {
+        # A read-only variable simply stays as it is; the build continues.
+    }
+}
 $ErrorActionPreference = "Stop"
 
 $supportDirectoryName = "bread-host-support"
@@ -652,12 +667,30 @@ try {
     $agentSkillData = @($bundledSkillFolders | ForEach-Object {
         $_.FullName + ":.agents/skills/" + $_.Name
     })
+    # The DXGI forwarding module ships with the source tree, so a clone builds a complete package
+    # without any MSVC toolchain. The shared distribution copy is only a convenience for a machine
+    # that has been used to run the product before; a clean checkout never needs it.
+    $dxgiProxySource = Join-Path $mcpRoot "src/dxgi_proxy.dll"
+    if (-not (Test-Path -LiteralPath $dxgiProxySource -PathType Leaf)) {
+        $sharedProxy = Join-Path $env:ProgramData "BreadUltra\rt\dxgi_proxy.dll"
+        if (Test-Path -LiteralPath $sharedProxy -PathType Leaf) {
+            $dxgiProxySource = $sharedProxy
+            Write-Host ("ReplayLab: using shared DXGI forwarding module from " + $sharedProxy)
+        } else {
+            Write-Host ("ReplayLab: no DXGI forwarding module available; the runtime will build " +
+                "one on first use where an MSVC toolchain is installed.")
+        }
+    }
     $mcpProviderData = @(
         ($continuationDriverSource + ":replaylab_helpers"),
         ((Join-Path $replayLabRoot "unity") + ":bread_unity"),
         ((Join-Path $mcpRoot "src/unreal_editor_script.py") + ":bread_unreal"),
-        ((Join-Path $mcpRoot "src/unreal_live_editor.py") + ":bread_unreal")
+        ((Join-Path $mcpRoot "src/unreal_live_editor.py") + ":bread_unreal"),
+        ((Join-Path $mcpRoot "src/injection_kit") + ":injection_kit")
     )
+    if (Test-Path -LiteralPath $dxgiProxySource -PathType Leaf) {
+        $mcpProviderData += ($dxgiProxySource + ":.")
+    }
     $agentData = @($agentSkillData) + @($mcpProviderData)
     $agentData += ((Join-Path $replayLabRoot "pyproject.toml") + ":replaylab_agent")
     $freezeJobs = @()
@@ -683,15 +716,24 @@ try {
         -AddData @($agentData) `
         -CopyMetadata $agentCopyMetadata -SharedSupport:$PortableHosts
 
+    # Several host tools import their helper module inside the function body so the dependency
+    # stays optional at import time. PyInstaller's analysis cannot see those imports, so they
+    # are named here explicitly or the frozen host fails at call time with ModuleNotFoundError.
+    # Named with their package prefix: these are collected as part of the `src` package, and a
+    # bare module name would not resolve inside the frozen bundle.
+    $mcpHiddenImports = @("src.target_survey", "src.trace_cleanup")
+
     $freezeJobs += Invoke-PyInstallerBuild $PythonExecutable "BreadMCP" $mcpEntry $mcpRoot `
         $mcpDist $mcpBuild $mcpSpec `
         -CollectAll @("mcp") `
         -CollectSubmodules @("src", "uvicorn", "starlette") `
+        -HiddenImports $mcpHiddenImports `
         -AddData @($mcpProviderData) -SharedSupport:$PortableHosts
 
     $freezeJobs += Invoke-PyInstallerBuild $PythonExecutable "ReplayLabInternal" $internalEntry $mcpRoot `
         $internalDist $internalBuild $internalSpec `
         -CollectSubmodules @("src", "uvicorn", "starlette") `
+        -HiddenImports $mcpHiddenImports `
         -AddData @($mcpProviderData) -SharedSupport:$PortableHosts
 
     $freezeJobs | Wait-Job | Out-Null
@@ -765,10 +807,18 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "The packaged BreadMCP.exe failed its --help smoke test."
     }
-    & $PythonExecutable $frozenMcpRouteProbe --agent $builtAgent `
-        --host $builtMcp --timeout 60 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "The packaged AgentHost -> MCP filter -> BreadMCP route failed its handshake/catalog smoke test."
+    # The route probe additionally requires shader compiler binaries under the output
+    # tools directory. Those are optional for the agent path and are shipped separately,
+    # so a missing toolchain must not fail the agent-host freeze.
+    $probeToolsPresent = Test-Path (Join-Path $OutputDirectory "tools\fxc.exe")
+    if ($probeToolsPresent) {
+        & $PythonExecutable $frozenMcpRouteProbe --agent $builtAgent `
+            --host $builtMcp --timeout 60 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "The packaged AgentHost -> MCP filter -> BreadMCP route failed its handshake/catalog smoke test."
+        }
+    } else {
+        Write-Host "ReplayLab: skipping MCP route probe (no shader tools in the output tree)."
     }
     & $builtInternal --help | Out-Null
     if ($LASTEXITCODE -ne 0) {

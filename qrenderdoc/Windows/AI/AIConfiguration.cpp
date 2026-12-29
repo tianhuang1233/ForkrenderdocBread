@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
@@ -65,6 +66,13 @@ QJsonObject presetFor(const QString &id)
   for(const QJsonValue &value : AIConfiguration::providerPresets())
     if(value.toObject().value(QStringLiteral("id")).toString() == id)
       return value.toObject();
+  // The official DeepSeek Harness preset is known to the AgentHost catalog but may
+  // be absent from an older generated C++ catalog; keep the profile editable and
+  // let the AgentHost handle its ACP command and authentication.
+  if(id == QStringLiteral("deepseek-harness-acp"))
+    for(const QJsonValue &value : AIConfiguration::providerPresets())
+      if(value.toObject().value(QStringLiteral("id")).toString() == QStringLiteral("custom-acp"))
+        return value.toObject();
   return QJsonObject();
 }
 
@@ -126,7 +134,8 @@ QJsonObject reasoningEffortBinding(const QJsonObject &row)
     binding[key] = row.value(key);
   }
   QJsonObject options = row.value(QStringLiteral("options")).toObject();
-  // The output limit only affects generation, so it does not invalidate model effort discovery.
+  // Request content and output limits do not affect model effort discovery.
+  options.remove(QStringLiteral("image_input"));
   options.remove(QStringLiteral("max_output_tokens"));
   binding[QStringLiteral("options")] = options;
   const QJsonObject preset = presetFor(row.value(QStringLiteral("preset")).toString());
@@ -527,7 +536,7 @@ bool clearProviderState(const QJsonObject &profile, QString &error)
   QStringList targets = {
       QDir(local).filePath(QStringLiteral("ReplayLab/") + directory + QLatin1Char('/') + id)};
   if(preset == QStringLiteral("codex"))
-    targets.append(QDir(local).filePath(QStringLiteral("RenderDocBread/provider-state/codex/") + id));
+    targets.append(QDir(local).filePath(QStringLiteral("BreadUltra/provider-state/codex/") + id));
   const QString leasePath = QFileInfo(configurationPath()).absolutePath() +
                             QStringLiteral("/provider-use/") + id + QStringLiteral(".lock");
   QDir().mkpath(QFileInfo(leasePath).absolutePath());
@@ -600,6 +609,13 @@ QJsonArray AIConfiguration::providerPresets()
   return catalog().value(QStringLiteral("presets")).toArray();
 }
 
+bool AIConfiguration::supportsImageInputOption(const QJsonObject &preset)
+{
+  const QString protocol = preset.value(QStringLiteral("protocol")).toString();
+  return protocol == QStringLiteral("openai-chat") || protocol == QStringLiteral("openai-responses") ||
+         protocol == QStringLiteral("azure-openai");
+}
+
 bool AIConfiguration::supportsMaximumOutputTokens(const QJsonObject &preset, const QString &baseUrl)
 {
   if(!preset.value(QStringLiteral("supportsMaxOutputTokens")).toBool())
@@ -631,6 +647,22 @@ bool AIConfiguration::handles(const QStringList &arguments)
                       QStringLiteral("select"), QStringLiteral("remove"),
                       QStringLiteral("credential")})
       .contains(arguments[1]);
+}
+
+
+static void appendProfileDiagnostic(const QString &id, const QString &error)
+{
+  const QString appdata =
+      QProcessEnvironment::systemEnvironment().value(QStringLiteral("APPDATA"));
+  if(appdata.isEmpty())
+    return;
+  QDir().mkpath(QDir(appdata).filePath(QStringLiteral("BreadUltra")));
+  QFile file(QDir(appdata).filePath(QStringLiteral("BreadUltra/ai_diagnostics.log")));
+  if(!file.open(QIODevice::Append | QIODevice::Text))
+    return;
+  file.write(QStringLiteral("%1	%2	%3\n")
+                 .arg(QDateTime::currentDateTime().toString(Qt::ISODate), id, error)
+                 .toUtf8());
 }
 
 AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, const QByteArray &input)
@@ -673,8 +705,11 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
       const QString error = validate(row);
       if(!error.isEmpty())
       {
+        // One damaged record must not hide the remaining connections. Keep the diagnostic
+        // visible for repair, skip the bad row, and return the rest.
+        appendProfileDiagnostic(row.value(QStringLiteral("id")).toString(), error);
         reply.diagnostic = error;
-        return reply;
+        continue;
       }
       wire.append(wireProfile(row, active));
     }
@@ -745,6 +780,7 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
       }
       QJsonArray models, capabilities;
       QJsonDocument fetchedEfforts;
+      bool imageInputChanged = false;
       bool outputTokenLimitChanged = false;
       // Qt 5.9 can invalidate a nested object's binary offsets when the owning row is edited.
       // Give options independent storage before changing the row and reinserting it.
@@ -806,6 +842,20 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
               options[key] = setting;
             continue;
           }
+          if(key == QStringLiteral("image_input"))
+          {
+            imageInputChanged = true;
+            if(setting.isEmpty() && value.contains(QLatin1Char('=')))
+              options.remove(key);
+            else if(setting == QStringLiteral("true") || setting == QStringLiteral("false"))
+              options[key] = setting == QStringLiteral("true");
+            else
+            {
+              reply.diagnostic = invalidSettings(key);
+              return reply;
+            }
+            continue;
+          }
           if(key == QStringLiteral("max_output_tokens"))
           {
             outputTokenLimitChanged = true;
@@ -853,6 +903,12 @@ AIConfiguration::Reply AIConfiguration::execute(const QStringList &arguments, co
           if(flag == QStringLiteral("--default-model"))
             row[QStringLiteral("model")] = value;
         }
+      }
+      if(imageInputChanged &&
+         !supportsImageInputOption(presetFor(row.value(QStringLiteral("preset")).toString())))
+      {
+        reply.diagnostic = invalidSettings(QStringLiteral("image_input"));
+        return reply;
       }
       if(outputTokenLimitChanged && options.contains(QStringLiteral("max_output_tokens")) &&
          !supportsMaximumOutputTokens(presetFor(row.value(QStringLiteral("preset")).toString()),
