@@ -319,6 +319,9 @@ VKAPI_ATTR void VKAPI_CALL hooked_vkDestroyInstance(VkInstance instance, const V
 #pragma comment( \
     linker,      \
     "/EXPORT:VK_LAYER_Bread_CaptureGetInstanceProcAddr=_VK_LAYER_Bread_CaptureGetInstanceProcAddr@8")
+#pragma comment( \
+    linker,      \
+    "/EXPORT:VK_LAYER_Bread_CaptureNegotiateLoaderLayerInterfaceVersion=_VK_LAYER_Bread_CaptureNegotiateLoaderLayerInterfaceVersion@4")
 #endif
 
 extern "C" {

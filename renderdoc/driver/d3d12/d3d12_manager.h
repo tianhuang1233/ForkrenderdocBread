@@ -844,7 +844,7 @@ struct D3D12InitialContents
   uint32_t numDescriptors;
   ID3D12DeviceChild *resource;
   byte *srcData;
-  size_t dataSize;
+  uint64_t dataSize;
   rdcarray<rdcstr> descriptorNames;
 
   rdcarray<uint32_t> subresources;

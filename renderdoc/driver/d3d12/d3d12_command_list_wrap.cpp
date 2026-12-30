@@ -4047,7 +4047,17 @@ void WrappedID3D12GraphicsCommandList::FinaliseExecuteIndirectEvents(BakedCmdLis
     {
       size_t baseCommandStart = idx;
       // We need to clone the signature nodes countExtraNode times
-      size_t countExtraNodes = countExtraActions * sigSize;
+      const uint64_t extraNodes = uint64_t(countExtraActions) * sigSize;
+      if(extraNodes > SIZE_MAX / sizeof(D3D12EventNode) - eventNodes.size() ||
+         extraNodes > SIZE_MAX / sizeof(SDChunk *) - sdFile->chunks.size())
+      {
+        range.End = 0;
+        exec.argBuf->Unmap(0, &range);
+        m_pDevice->ReportFatalError(
+            RDResult(ResultCode::OutOfMemory, "Too many ExecuteIndirect events for this process"));
+        return;
+      }
+      const size_t countExtraNodes = size_t(extraNodes);
       sdFile->chunks.reserve(sdFile->chunks.size() + countExtraNodes);
       // Insert space for the new nodes
       const size_t oldSize = eventNodes.size();

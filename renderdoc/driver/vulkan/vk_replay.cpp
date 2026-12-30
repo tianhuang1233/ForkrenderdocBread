@@ -6316,12 +6316,12 @@ rdcstr VulkanReplay::PrepareEventShaderFloatPreview(uint32_t eventId, uint32_t o
         return "Independent float preview cannot preserve this Vulkan attachment extension";
       requested.sourceViews.push_back(GetResID(color.imageView));
     }
+    const VkImageView depthView = rendering.depth.imageView;
+    const VkImageView stencilView = rendering.stencil.imageView;
     if(rendering.depth.pNext || rendering.stencil.pNext ||
-       (rendering.depth.imageView && rendering.stencil.imageView &&
-        rendering.depth.imageView != rendering.stencil.imageView))
+       (depthView != VK_NULL_HANDLE && stencilView != VK_NULL_HANDLE && depthView != stencilView))
       return "Independent float preview requires a shared Vulkan depth/stencil view";
-    requested.sourceViews.push_back(GetResID(
-        rendering.depth.imageView ? rendering.depth.imageView : rendering.stencil.imageView));
+    requested.sourceViews.push_back(GetResID(depthView != VK_NULL_HANDLE ? depthView : stencilView));
   }
   else
   {
