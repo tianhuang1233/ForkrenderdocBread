@@ -926,10 +926,14 @@ def test_chat_context_freeze_is_serial_async_and_file_polled() -> None:
     assert "AbandonCurrentContextFreezeJSON(" not in poll
     assert "BlockInvoke" not in poll
     assert "processEvents" not in source
+
+    # Only the queued request is released. Keep polling the previous job until
+    # its terminal result arrives, even if the original request was removed.
     timeout = poll[poll.index("m_ChatContextFreezeTimedOut = true;") :]
     assert timeout.index("failQueuedChatContextFreeze(") < timeout.index(
-        "m_ChatContextFreezeJobId.clear();"
+        "advanceChatContextFreeze();"
     )
+    assert "m_ChatContextFreezeJobId.clear()" not in timeout + fail
 
     # Keep the request queued without a snapshot. Clearing the job ID prevents
     # a late result from posting a second notice for the same failed freeze.
